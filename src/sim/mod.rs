@@ -52,6 +52,7 @@ pub enum SimFirmware {
     DaplinkRs {
         revision: String,
     },
+    JLink,
     /// Ours built with a USB ID the tool does not know, as for pid.codes' test ID.
     OtherId {
         vid: u16,
@@ -66,6 +67,7 @@ impl SimFirmware {
             SimFirmware::Stock { version } => format!("SIMFW:stock:{version};"),
             SimFirmware::StockHid { version } => format!("SIMFW:stockhid:{version};"),
             SimFirmware::DaplinkRs { revision } => format!("SIMFW:daplinkrs:{revision};"),
+            SimFirmware::JLink => "SIMFW:jlink:;".to_owned(),
             SimFirmware::OtherId { vid, pid } => format!("SIMFW:otherid:{vid:04x}{pid:04x};"),
         }
     }
@@ -85,6 +87,7 @@ impl SimFirmware {
             "daplinkrs" => Some(SimFirmware::DaplinkRs {
                 revision: value.to_owned(),
             }),
+            "jlink" => Some(SimFirmware::JLink),
             "otherid" => {
                 let id = u32::from_str_radix(value, 16).ok()?;
                 Some(SimFirmware::OtherId {
@@ -486,6 +489,7 @@ impl World {
         let instance = u.instance.clone()?;
         let (vid, pid) = match (&u.mode, u.mini) {
             (Mode::Firmware(SimFirmware::DaplinkRs { .. }), _) => ids::id_for(Role::DaplinkRs),
+            (Mode::Firmware(SimFirmware::JLink), _) => ids::id_for(Role::JLink),
             (Mode::Firmware(SimFirmware::OtherId { vid, pid }), _) => (*vid, *pid),
             (Mode::Firmware(_), _) => ids::id_for(Role::Probe),
             (Mode::Bootloader, false) => ids::id_for(Role::Bootloader),
@@ -528,6 +532,13 @@ impl World {
                 true,
                 false,
             ),
+            Mode::Firmware(SimFirmware::JLink) => (
+                Some(format!("001060{:06}", unit + 1)),
+                Some("SEGGER".to_owned()),
+                Some("J-Link".to_owned()),
+                false,
+                false,
+            ),
             Mode::Bootloader | Mode::Silent => (
                 None,
                 Some("NXP SEMICONDUCTOR INC".to_owned()),
@@ -548,6 +559,7 @@ impl World {
                 Mode::Firmware(SimFirmware::Ours { .. }) => ours_bcd_device(u),
                 // As daplink-rs 507437947 reports it.
                 Mode::Firmware(SimFirmware::DaplinkRs { .. }) => 0x0010,
+                Mode::Firmware(SimFirmware::JLink) => 0x0100,
                 // The Pro's with no jumper (mculink-stock-notes); nothing reads stock's.
                 Mode::Firmware(_) => 0x0337,
                 Mode::Bootloader | Mode::Silent => 0x0100,
@@ -656,6 +668,7 @@ pub const SCENARIOS: &[(&str, &str)] = &[
         "one unit running stock V3.108, before the jumper-free update",
     ),
     ("stock-hid", "one unit running stock V2.245, HID only"),
+    ("jlink", "one MCU-Link Pro running J-Link firmware"),
     (
         "daplink-rs",
         "one unit running daplink-rs's MCU-Link build, revision 507437947680",
@@ -1128,6 +1141,10 @@ impl SimBus {
                         minor: 245,
                     },
                 });
+            }
+            "jlink" => {
+                let unit = bus.add_running(SimFirmware::JLink);
+                bus.set_board(unit, Ours::BOARD_MCU_LINK_PRO);
             }
             "isp" => {
                 bus.add_bootloader(false);

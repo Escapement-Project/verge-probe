@@ -125,6 +125,8 @@ pub enum State {
         identity: Identity,
         firmware: Firmware,
     },
+    /// Running J-Link firmware, identified by its USB ID.
+    JLink,
     /// Running Verge with its CMSIS-DAP interface held by another program, a debugger most likely,
     /// and asked over Verge Aux instead. Nothing that goes through CMSIS-DAP reaches it, an update
     /// included.
@@ -316,7 +318,7 @@ impl Unit {
                 .product
                 .as_deref()
                 .map_or(Hardware::Unknown, Hardware::from_stock_product),
-            State::Bootloader => Hardware::Unknown,
+            State::JLink | State::Bootloader => Hardware::Unknown,
             State::MiniBootloader => Hardware::Other("an MCU-Link mini".into()),
         }
     }
@@ -349,6 +351,7 @@ impl fmt::Display for State {
                 Some(protocol) if !protocol.is_empty() => write!(f, "daplink-rs {protocol}"),
                 _ => write!(f, "daplink-rs"),
             },
+            State::JLink => write!(f, "J-Link firmware for MCU-Link"),
             State::Held { ours } => write!(
                 f,
                 "Verge, build {}, its CMSIS-DAP held by another program",
@@ -484,6 +487,7 @@ fn query<B: Bus>(bus: &B, device: UsbDevice, role: Role) -> Unit {
     let state = match role {
         Role::Bootloader => State::Bootloader,
         Role::MiniBootloader => State::MiniBootloader,
+        Role::JLink => State::JLink,
         Role::Probe | Role::DaplinkRs if !device.dap_v2 => match swd_jumper(&device) {
             Some(firmware) => State::SwdJumper { firmware },
             None => State::Unreadable {

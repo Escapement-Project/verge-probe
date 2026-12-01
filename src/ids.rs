@@ -16,13 +16,15 @@ pub enum Role {
     /// device has this role only when its strings say daplink-rs on an MCU-Link
     /// ([`crate::bus::UsbDevice::role`]).
     DaplinkRs,
+    /// Running SEGGER's J-Link firmware for MCU-Link.
+    JLink,
 }
 
 impl Role {
-    /// Whether the unit runs a firmware, which the tool may open and ask what it is.
+    /// Whether the unit runs a probe firmware.
     #[must_use]
     pub fn is_firmware(self) -> bool {
-        matches!(self, Role::Probe | Role::DaplinkRs)
+        matches!(self, Role::Probe | Role::DaplinkRs | Role::JLink)
     }
 }
 
@@ -59,6 +61,17 @@ pub const KNOWN_IDS: &[KnownId] = &[
         pid: 0x0204,
         role: Role::DaplinkRs,
     },
+    KnownId {
+        vid: 0x1366,
+        pid: 0x1060,
+        role: Role::JLink,
+    },
+    // NXP's LinkServer udev rules also list this MCU-Link J-Link ID.
+    KnownId {
+        vid: 0x1366,
+        pid: 0x1024,
+        role: Role::JLink,
+    },
 ];
 
 /// The role of a USB ID, or `None` for a device this tool ignores.
@@ -91,6 +104,10 @@ mod tests {
         assert_eq!(role(0x1fc9, 0x0022), Some(Role::MiniBootloader));
         assert_eq!(role(0x1fc9, 0x0023), None);
         assert_eq!(role(0x0d28, 0x0204), Some(Role::DaplinkRs));
+        assert_eq!(role(0x1366, 0x1060), Some(Role::JLink));
+        assert_eq!(role(0x1366, 0x1024), Some(Role::JLink));
+        assert_eq!(role(0x1366, 0x0101), None);
+        assert_eq!(role(0x1366, 0x1020), None);
     }
 
     #[test]
@@ -100,6 +117,7 @@ mod tests {
             Role::Bootloader,
             Role::MiniBootloader,
             Role::DaplinkRs,
+            Role::JLink,
         ] {
             let (vid, pid) = id_for(role);
             assert_eq!(super::role(vid, pid), Some(role));

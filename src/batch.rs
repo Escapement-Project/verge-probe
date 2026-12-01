@@ -203,6 +203,9 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
         State::MiniBootloader => {
             return Verdict::Skip("an MCU-Link mini, which verge does not work with".into());
         }
+        State::JLink => {
+            return Verdict::Skip("runs J-Link firmware, which needs the ISP jumper".into());
+        }
         State::Unreadable { reason, .. } => {
             return Verdict::Skip(format!("it could not be asked what it runs: {reason}"));
         }
@@ -252,6 +255,7 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
             return Verdict::Skip("in ISP mode, which this batch does not take".into());
         }
         State::MiniBootloader
+        | State::JLink
         | State::Held { .. }
         | State::Unreadable { .. }
         | State::SwdJumper { .. }

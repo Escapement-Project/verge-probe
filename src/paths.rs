@@ -192,6 +192,7 @@ pub fn offer(unit: &Unit, all: &[Unit]) -> Offer {
                 "This daplink-rs build has no command to restart into its bootloader.".into(),
             ),
         },
+        State::JLink => {}
         // The bootloader would refuse the same user, so no path is open until it may.
         State::Unreadable { reason, .. } if reason == crate::detect::DENIED => {
             offer.notes.push(if cfg!(target_os = "linux") {
