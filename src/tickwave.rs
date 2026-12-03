@@ -20,9 +20,7 @@ use escapement_tickwave_format::mapping::{Spacing, finest_shift};
 use escapement_tickwave_format::model::{Gap, Ratio};
 use escapement_tickwave_format::recut::{Recutter, shifts_for};
 use escapement_tickwave_format::snapshot::Snapshot;
-use escapement_tickwave_format::writer::{
-    Bundle, Compression, Finish, Finished, WriteOptions, Writer,
-};
+use escapement_tickwave_format::writer::{Bundle, Finish, Finished, WriteOptions, Writer};
 
 use crate::probe::CalibrationPoint;
 use crate::record::temp_beside;
@@ -122,12 +120,7 @@ pub fn nanos(tick: i64, clock_hz: u32) -> u64 {
 pub use crate::record::Context;
 
 pub fn write_options() -> WriteOptions {
-    WriteOptions {
-        level: 16,
-        block_bytes: 1 << 20,
-        promise_with_items: false,
-        compression: Compression::Spread,
-    }
+    WriteOptions::default().with_level(16)
 }
 
 /// The finest overview level's shift for a pair period, by tickwave's rule, which every channel
@@ -145,35 +138,14 @@ fn int(scale: i64) -> AnalogCoding {
 }
 
 fn analog(name: &str, unit: &str, period: Ratio, coding: AnalogCoding) -> DeclaredChannel {
-    DeclaredChannel {
-        name: name.into(),
-        source_name: name.into(),
-        source: 0,
-        data: DeclaredKind::Analog {
-            unit: unit.into(),
-            period,
-            coding,
-            significant: Some(4),
-            phase: None,
-        },
-        shaping: Default::default(),
-        overview_shift: None,
-        requires: Vec::new(),
-        codec: None,
-    }
+    DeclaredChannel::new(
+        name.into(),
+        DeclaredKind::analog(unit.into(), period, coding).with_significant(Some(4)),
+    )
 }
 
 fn digital(name: &str, initial: bool) -> DeclaredChannel {
-    DeclaredChannel {
-        name: name.into(),
-        source_name: name.into(),
-        source: 0,
-        data: DeclaredKind::Digital { initial },
-        shaping: Default::default(),
-        overview_shift: None,
-        requires: Vec::new(),
-        codec: None,
-    }
+    DeclaredChannel::new(name.into(), DeclaredKind::digital(initial))
 }
 
 fn points(points: &[CalibrationPoint]) -> String {
@@ -585,16 +557,8 @@ impl DioOpen {
             extra.insert("started_utc".into(), started.clone());
         }
         source.extra = extra;
-        let declaration = Declaration {
-            timebase,
-            channels,
-            derived: Vec::new(),
-            sources: vec![source],
-            title: None,
-            meta: BTreeMap::new(),
-            overview_shift: DIO_OVERVIEW_SHIFT,
-            requires: Vec::new(),
-        };
+        let declaration = Declaration::new(timebase, channels, vec![source])
+            .with_overview_shift(DIO_OVERVIEW_SHIFT);
         Ok(Self {
             writer: Writer::new(declaration, write_options())?,
             clock_hz: header.clock_hz,
@@ -716,12 +680,10 @@ impl DioOpen {
             .expect("one candidate");
         let mut extra = BTreeMap::new();
         extra.insert("end_reason".into(), end_reason(self.reason));
-        let finish = Finish {
-            extra: vec![extra],
-            bundle: Some(Bundle::Generated { stem: stem.into() }),
-            view: Some(verge_view()),
-            lost_after: BTreeMap::new(),
-        };
+        let finish = Finish::default()
+            .with_extra(vec![extra])
+            .with_bundle(Some(Bundle::generated(stem.into())))
+            .with_view(Some(verge_view()));
         let ends = vec![end; self.pins.len()];
         Ok(self.writer.finish(end, &ends, finish)?)
     }
@@ -769,19 +731,11 @@ impl Open {
         source.converter =
             Some(concat!("escapement-verge-probe ", env!("CARGO_PKG_VERSION")).into());
         source.extra = header_extra(header, context);
-        let declaration = Declaration {
-            timebase,
-            channels,
-            derived: vec![Derived {
-                significant: Some(4),
-                ..Derived::multiply("P", "W", "I", "V")
-            }],
-            sources: vec![source],
-            title: None,
-            meta: BTreeMap::new(),
-            overview_shift: overview_shift(period),
-            requires: Vec::new(),
-        };
+        let declaration = Declaration::new(timebase, channels, vec![source])
+            .with_derived(vec![
+                Derived::multiply("P", "W", "I", "V").with_significant(Some(4)),
+            ])
+            .with_overview_shift(overview_shift(period));
         Ok(Self {
             writer: Writer::new(declaration, write_options())?,
             header: header.clone(),
@@ -1195,12 +1149,11 @@ impl Open {
         } else {
             BTreeMap::new()
         };
-        let finish = Finish {
-            extra: vec![extra],
-            bundle: Some(Bundle::Generated { stem: stem.into() }),
-            view: Some(verge_view()),
-            lost_after,
-        };
+        let finish = Finish::default()
+            .with_extra(vec![extra])
+            .with_bundle(Some(Bundle::generated(stem.into())))
+            .with_view(Some(verge_view()))
+            .with_lost_after(lost_after);
         Ok(self.writer.finish(end - self.base, &ends, finish)?)
     }
 }
@@ -1208,13 +1161,10 @@ impl Open {
 /// How a recording opens elsewhere: every channel, in Verge's colour in data (the design tokens'
 /// `series-verge`), as the project's published recordings store it.
 fn verge_view() -> View {
-    View {
-        colour: Some(Colour {
-            day: "#0f8a6c".into(),
-            night: "#1aa384".into(),
-        }),
-        ..View::default()
-    }
+    View::default().with_colour(Some(Colour {
+        day: "#0f8a6c".into(),
+        night: "#1aa384".into(),
+    }))
 }
 
 /// How much of a file compaction and recovery read at a time.
@@ -1317,7 +1267,7 @@ pub fn compacted(path: &Path) -> Result<Compacted> {
     if let Some(header) = &header {
         recutter.shifts(shifts_for(header));
     }
-    recutter.bundle(Bundle::Generated { stem: stem(path) });
+    recutter.bundle(Bundle::generated(stem(path)));
     pieces(File::open(path)?, |bytes| {
         recutter.feed(bytes)?;
         out.write_all(recutter.output())?;

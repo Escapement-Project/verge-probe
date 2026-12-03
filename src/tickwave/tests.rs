@@ -1848,16 +1848,8 @@ fn laid_out(period: Ratio, phase: Option<Ratio>) -> Vec<u8> {
     }
     let mut source = SourceHeader::new(SourceFormat::Other(FORMAT.into()), timebase);
     source.extra = header_extra(&header, &Context::default());
-    let declaration = Declaration {
-        timebase,
-        channels,
-        derived: Vec::new(),
-        sources: vec![source],
-        title: None,
-        meta: BTreeMap::new(),
-        overview_shift: overview_shift(period),
-        requires: Vec::new(),
-    };
+    let declaration = Declaration::new(timebase, channels, vec![source])
+        .with_overview_shift(overview_shift(period));
     let mut writer = Writer::new(declaration, write_options()).unwrap();
     for c in [V, I] {
         writer.run(c, 0, 0).unwrap();
