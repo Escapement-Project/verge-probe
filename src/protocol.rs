@@ -97,7 +97,8 @@ impl BoardKind {
 impl VergeInfo {
     /// Whether the firmware frames `format` once the host has activated it on the target.
     pub fn frames(&self, format: ScanFormat) -> bool {
-        self.scan_formats & (1 << format.oscan()) != 0
+        // OScan0 is SCNFMT 8.
+        self.scan_formats & (1 << (8 + format.oscan())) != 0
     }
 
     /// Whether cJTAG framing was on when the info was read.

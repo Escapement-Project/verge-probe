@@ -300,6 +300,7 @@ pub fn request_ours_bootloader(link: &mut dyn DapLink) -> Result<(), LinkError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use probe_rs::probe::cmsisdap::ScanFormat;
 
     /// Answers from a fixed table, and records what it was asked.
     struct Table {
@@ -405,6 +406,10 @@ mod tests {
             format_7(Ours::BOARD_ON_BOARD).scan_format_names(),
             Some(vec![])
         );
+        for format in ScanFormat::ALL {
+            assert!(format_7(Ours::BOARD_MCU_LINK_PRO).frames(format));
+            assert!(!format_7(Ours::BOARD_ON_BOARD).frames(format));
+        }
         // Format 6's field lists 0x83's formats, here OScan1 and OScan2, and this host does not
         // send 0x83.
         let older = parse_identify(&identify_reply(6, "26ea505", &[0, 0, 6, 0, 0, 0, 0, 0, 0]))
