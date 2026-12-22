@@ -324,8 +324,8 @@ target, so check `detected`.
 `attach` opens a probe and attaches in one call: the probe with a serial number, or the only one
 attached, over the protocol you name, at an optional clock in kHz. It takes any probe for SWD and
 JTAG, so check it with `is_mcu_link` before you send Verge's commands. For cJTAG it refuses a probe
-that isn't an MCU-Link running Verge, and brings the target up in the scan format you name, or
-OScan1. To bring a cJTAG target up in OScan2 at 1 MHz:
+that isn't an MCU-Link running Verge, and Verge v0.2.0 or older. It brings the target up in the scan
+format you name, or OScan1. To bring a cJTAG target up in OScan2 at 1 MHz:
 
 ```rust,no_run
 use escapement_verge_probe::attach;

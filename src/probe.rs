@@ -1823,8 +1823,8 @@ pub fn prepare_probe(
     Ok(())
 }
 
-/// On an MCU-Link, before probe-rs selects cJTAG: refuses one whose firmware has none, or whose
-/// `0x95` does not select the next connect's format yet (info format 8).
+/// On an MCU-Link, before probe-rs selects cJTAG: refuses one whose firmware has none, or is from
+/// before revision 0.4 of the proposed commands, which probe-rs sends (info format 10).
 fn require_cjtag<T: VergeTransport + ?Sized>(transport: &mut T) -> Result<(), AttachError> {
     let info = VergeControl::new(transport)
         .info()
@@ -1832,7 +1832,7 @@ fn require_cjtag<T: VergeTransport + ?Sized>(transport: &mut T) -> Result<(), At
         .cloned();
     match info {
         None => Err(AttachError::NotVerge),
-        Some(info) if info.version < 8 => Err(AttachError::VergeTooOld(info.firmware)),
+        Some(info) if info.version < 10 => Err(AttachError::VergeTooOld(info.firmware)),
         Some(info) if info.scan_formats == 0 => Err(AttachError::NoCjtag),
         Some(_) => Ok(()),
     }
@@ -3278,14 +3278,14 @@ mod tests {
             (result, transport.commands)
         };
         let identify = (INFO_COMMAND, vec![]);
-        let (result, sent) = prepare(info_reply(8, 0, BoardKind::Pro.number(), 0, 0));
+        let (result, sent) = prepare(info_reply(10, 0, BoardKind::Pro.number(), 0x6600, 0));
         assert!(result.is_ok());
         assert_eq!(sent, std::slice::from_ref(&identify));
-        let (result, sent) = prepare(info_reply(8, 0, BoardKind::OnBoard.number(), 0, 0));
+        let (result, sent) = prepare(info_reply(10, 0, BoardKind::OnBoard.number(), 0, 0));
         assert!(matches!(result, Err(AttachError::NoCjtag)));
         assert_eq!(sent, std::slice::from_ref(&identify));
-        // Format 7 has 0x95, but on it a Format sent while disconnected selects nothing.
-        let (result, sent) = prepare(info_reply(7, 0, BoardKind::Pro.number(), 0, 0));
+        // Format 9 has 0x95 and 0x96 as the proposal's earlier revision had them.
+        let (result, sent) = prepare(info_reply(9, 0, BoardKind::Pro.number(), 0, 0));
         assert!(matches!(result, Err(AttachError::VergeTooOld(build)) if build == "test-build"));
         assert_eq!(sent, std::slice::from_ref(&identify));
         // NXP's firmware: 0x82 without CJTAG.
