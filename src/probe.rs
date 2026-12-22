@@ -2428,11 +2428,16 @@ mod tests {
         if version >= 3 {
             reply.push(board);
         }
+        // Format 10 moved the scan formats to the end.
         if version >= 4 {
+            let formats = if version < 10 { formats } else { 0 };
             reply.extend_from_slice(&formats.to_le_bytes());
         }
         if version >= 6 {
             reply.extend_from_slice(&extended_capabilities.to_le_bytes());
+        }
+        if version >= 10 {
+            reply.extend_from_slice(&formats.to_le_bytes());
         }
         reply
     }
@@ -3180,6 +3185,7 @@ mod tests {
             (6, Some(BoardKind::Pro), 0, 0x7),
             (7, Some(BoardKind::Pro), protocol::CJTAG_FORMATS, 0x7),
             (8, Some(BoardKind::Pro), protocol::CJTAG_FORMATS, 0x7),
+            (10, Some(BoardKind::Pro), 0x204, 0x7),
         ] {
             let reply = info_reply(version, 0xA5, 1, 0x204, 0x7);
             let mut send = |command_id, payload: &[u8]| {

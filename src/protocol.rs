@@ -46,7 +46,8 @@ pub(crate) const I2C_REQUEST_HEADER: usize = 10;
 pub(crate) const BUS_REPLY_HEADER: usize = 4;
 /// The largest packet any Verge transport has: bulk at high speed.
 pub(crate) const LARGEST_PACKET: usize = 512;
-/// The scan formats `0x95` selects, bit n for SCNFMT n: OScan1, OScan2, OScan5 and OScan6.
+/// The scan formats info formats 7 to 9 leave unsaid, bit n for SCNFMT n: OScan1, OScan2, OScan5 and
+/// OScan6.
 pub(crate) const CJTAG_FORMATS: u32 = 1 << 9 | 1 << 10 | 1 << 13 | 1 << 14;
 pub(crate) const SAMPLE_FILL_MAX: u8 = 32;
 
@@ -62,8 +63,9 @@ pub struct VergeInfo {
     pub firmware: String,
     /// Board kind reported by info format version 3 and later.
     pub board: Option<BoardKind>,
-    /// Bit `n` is set when the probe frames SCNFMT `n`, selected with `0x95`. That is OScan1, 2, 5
-    /// and 6 from info format 7, except on an on-board MCU-Link, and none before format 7.
+    /// Bit `n` is set when the probe frames SCNFMT `n`, selected with `0x95`. The firmware lists them
+    /// from info format 10. In formats 7 to 9 they are OScan1, 2, 5 and 6, except on an on-board
+    /// MCU-Link, and before format 7 there are none.
     pub scan_formats: u32,
     /// Energy and other extended capability bits.
     pub extended_capabilities: u32,
@@ -340,14 +342,20 @@ pub(crate) fn decode_info(reply: &[u8]) -> Result<Option<VergeInfo>, &'static st
         info.board = Some(BoardKind::from_byte(*tail.first().ok_or(short)?));
         tail = &tail[1..];
     }
-    // Formats 4 to 6 put vendor command 0x83's scan formats here, and this host does not send
-    // 0x83. From format 7 the field is 0, and every board but the on-board MCU-Link has 0x95.
-    if version >= 7 && info.board != Some(BoardKind::OnBoard) {
+    let field = |at: usize| -> Result<u32, &'static str> {
+        let bytes = tail.get(at..at + 4).ok_or(short)?;
+        Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| short)?))
+    };
+    // Formats 4 to 6 put vendor command 0x83's scan formats in the first field, and this host does
+    // not send 0x83. From format 7 the field is 0, and every board but the on-board MCU-Link has
+    // 0x95.
+    if version >= 10 {
+        info.scan_formats = field(8)?;
+    } else if version >= 7 && info.board != Some(BoardKind::OnBoard) {
         info.scan_formats = CJTAG_FORMATS;
     }
     if version >= 6 {
-        info.extended_capabilities =
-            u32::from_le_bytes(tail.get(4..8).ok_or(short)?.try_into().map_err(|_| short)?);
+        info.extended_capabilities = field(4)?;
     }
     Ok(Some(info))
 }

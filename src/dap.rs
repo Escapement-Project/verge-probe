@@ -423,6 +423,37 @@ mod tests {
     }
 
     #[test]
+    fn the_cjtag_formats_are_read_from_format_10_on() {
+        let tail = |map: u32| {
+            let mut tail = vec![Ours::BOARD_MCU_LINK_PRO, 0, 0, 0, 0, 0, 0, 0, 0];
+            tail.extend_from_slice(&map.to_le_bytes());
+            tail
+        };
+        // OScan1 and OScan6, SCNFMT 9 and 14.
+        let ours = parse_identify(&identify_reply(10, "bd2fa71", &tail(0x4200)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [
+                ScanFormat::OScan1,
+                ScanFormat::OScan2,
+                ScanFormat::OScan5,
+                ScanFormat::OScan6
+            ]
+            .map(|format| ours.frames(format)),
+            [true, false, false, true]
+        );
+        let none = parse_identify(&identify_reply(10, "bd2fa71", &tail(0)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(none.scan_format_names(), Some(vec![]));
+        assert!(matches!(
+            parse_identify(&identify_reply(10, "bd2fa71", &tail(0)[..12])),
+            Err(DapError::Short { command: 0x82, .. })
+        ));
+    }
+
+    #[test]
     fn a_dio_reply_carries_its_groups() {
         let dio = parse_dio(&[0x8E, 0x00, 0x07, 0x05, 0x0D, 0x0F, 2, 0x07, 0x08])
             .unwrap()
