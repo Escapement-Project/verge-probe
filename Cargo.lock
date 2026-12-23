@@ -699,8 +699,8 @@ dependencies = [
 
 [[package]]
 name = "escapement-tickwave-format"
-version = "0.2.0"
-source = "git+https://github.com/Escapement-Project/tickwave?tag=v0.2.0#6d1ac19442a920352771258db11d0d12e69238ab"
+version = "0.3.0"
+source = "git+https://github.com/Escapement-Project/tickwave?tag=v0.3.0#74ed59ca0fa83294dea2d3e2f35cbc0c12d4a6d6"
 dependencies = [
  "blake3",
  "postcard",
@@ -716,8 +716,8 @@ dependencies = [
 
 [[package]]
 name = "escapement-tickwave-view"
-version = "0.2.0"
-source = "git+https://github.com/Escapement-Project/tickwave?tag=v0.2.0#6d1ac19442a920352771258db11d0d12e69238ab"
+version = "0.3.0"
+source = "git+https://github.com/Escapement-Project/tickwave?tag=v0.3.0#74ed59ca0fa83294dea2d3e2f35cbc0c12d4a6d6"
 dependencies = [
  "escapement-tickwave-format",
  "foldhash",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "escapement-verge-probe"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "csv",
