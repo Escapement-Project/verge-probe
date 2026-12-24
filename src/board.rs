@@ -47,6 +47,16 @@ impl Board {
         }
     }
 
+    /// Its ISP jumper, as the board's print names it. The two boards number their jumpers apart: J4
+    /// on the standalone MCU-Link turns its serial port off.
+    #[must_use]
+    pub fn isp_jumper(self) -> &'static str {
+        match self {
+            Board::McuLink => "J3",
+            Board::McuLinkPro => "J4",
+        }
+    }
+
     /// Its name with its article, for a sentence.
     #[must_use]
     pub fn a(self) -> &'static str {
@@ -69,6 +79,9 @@ impl fmt::Display for Board {
         f.write_str(self.name())
     }
 }
+
+/// Which jumper the ISP jumper is, where nothing says which board a unit is.
+pub const ISP_JUMPERS: &str = "J3 on a standalone MCU-Link, J4 on an MCU-Link Pro";
 
 /// The boards an image runs on, to follow "built for" in a sentence: "the standalone MCU-Link
 /// only", or "the standalone MCU-Link and the MCU-Link Pro".

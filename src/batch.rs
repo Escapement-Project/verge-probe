@@ -204,7 +204,10 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
             return Verdict::Skip("an MCU-Link mini, which verge does not work with".into());
         }
         State::JLink => {
-            return Verdict::Skip("runs J-Link firmware, which needs the ISP jumper".into());
+            return Verdict::Skip(format!(
+                "runs J-Link firmware, which needs the {}",
+                unit.hardware().isp_jumper()
+            ));
         }
         State::Unreadable { reason, .. } => {
             return Verdict::Skip(format!("it could not be asked what it runs: {reason}"));
@@ -325,9 +328,11 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
     let offer = paths::offer(unit, std::slice::from_ref(unit));
     match offer.best() {
         Some(Path::OursJumperFree | Path::StockJumperFree) => Verdict::Take,
-        Some(Path::Jumper) => {
-            Verdict::Skip(format!("needs the ISP jumper. {}", offer.notes.join(" ")))
-        }
+        Some(Path::Jumper) => Verdict::Skip(format!(
+            "needs the {}. {}",
+            unit.hardware().isp_jumper(),
+            offer.notes.join(" ")
+        )),
         _ => Verdict::Skip(offer.notes.join(" ")),
     }
 }

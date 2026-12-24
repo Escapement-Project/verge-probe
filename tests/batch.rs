@@ -435,7 +435,7 @@ fn the_filter_takes_only_what_it_names() {
     assert_eq!(status(&batch, "1-2"), Status::Updated);
     assert!(skipped("1-3").contains("does not take"));
     // Below the limit, but with no jumper-free update of its own.
-    assert!(skipped("1-4").contains("needs the ISP jumper"));
+    assert!(skipped("1-4").contains("needs the ISP jumper (J3)"));
 }
 
 #[test]

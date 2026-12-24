@@ -129,7 +129,8 @@ stop left behind, and its `recovery` says what to do about it.
 
 `offer(unit, &units)` says how a probe can be updated, without changing anything, as `verge list`
 shows it. A probe running NXP's firmware older than V3.122 needs the ISP jumper: unplug it, fit the
-jumper, and plug it back in. It then comes up in ISP mode.
+jumper, and plug it back in. It then comes up in ISP mode. `Board::isp_jumper` gives the jumper's name
+on each board.
 
 ### ISP mode
 

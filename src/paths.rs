@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::detect::{Firmware, Guess, Jumpered, State, Unit};
+use crate::detect::{Firmware, Guess, Hardware, Jumpered, State, Unit};
 
 /// A way to update a unit, as [`offer`] lists them for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,9 +32,9 @@ impl Path {
         )
     }
 
-    /// What the path involves, in a sentence or two for a user.
+    /// What the path involves for a unit on `hardware`, in a sentence or two for a user.
     #[must_use]
-    pub fn describe(self) -> &'static str {
+    pub fn describe(self, hardware: &Hardware) -> String {
         match self {
             Path::OursJumperFree => {
                 "Asks the firmware to restart into its bootloader, flashes the probe and restarts it."
@@ -46,10 +46,14 @@ impl Path {
                 "Asks daplink-rs to restart into its bootloader, flashes the probe and restarts it."
             }
             Path::Jumper => {
-                "Unplug the probe, fit the ISP jumper, and plug it back in so that its bootloader starts. Flash it, then unplug it and take the jumper off."
+                return format!(
+                    "Unplug the probe, fit the {}, and plug it back in so that its bootloader starts. Flash it, then unplug it and take the jumper off.",
+                    hardware.isp_jumper()
+                );
             }
             Path::FlashNow => "The probe is in ISP mode already.",
         }
+        .to_owned()
     }
 }
 
