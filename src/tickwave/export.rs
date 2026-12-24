@@ -131,10 +131,10 @@ impl Line {
     /// as known at its level: the Recorder gives it the header's levels, which an export takes as
     /// the pins' levels until the stream's first report.
     fn at(layout: &Layout, channel: usize, from: i64, cancel: &AtomicBool) -> Result<Self> {
-        let ChannelPlace::Digital { start, gaps, .. } = layout.recording.known(channel)? else {
+        let ChannelPlace::Digital { start, end, gaps } = layout.recording.known(channel)? else {
             return Err(Error::NotVerge);
         };
-        let known = !gaps.iter().any(|g| g.from <= from && from < g.to);
+        let known = from < end && !gaps.iter().any(|g| g.from <= from && from < g.to);
         let (level, _) =
             layout
                 .recording
@@ -153,9 +153,12 @@ impl Line {
         let (_, edges) = layout.recording.edges(self.channel, from, to, cancel)?;
         let mut events: Vec<(i64, u8, Option<bool>)> =
             edges.into_iter().map(|t| (t, EDGE, None)).collect();
-        let ChannelPlace::Digital { gaps, .. } = layout.recording.known(self.channel)? else {
+        let ChannelPlace::Digital { end, gaps, .. } = layout.recording.known(self.channel)? else {
             return Err(Error::NotVerge);
         };
+        if (from..to).contains(&end) {
+            events.push((end, UNKNOWN, None));
+        }
         for g in gaps {
             if (from..to).contains(&g.from) {
                 events.push((g.from, UNKNOWN, None));

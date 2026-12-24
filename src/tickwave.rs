@@ -319,7 +319,7 @@ struct Open {
     /// The levels the DIO channels hold; none until a stream attached to a running capture
     /// places its first gap.
     dio_levels: Option<u8>,
-    /// The latest DIO tick placed: one past an edge, or a gap's `to`.
+    /// The latest DIO tick placed: one past an edge or a gap's `to`.
     dio_end: i64,
     /// Where an attached stream's first DIO gap ends: the pins are known there, so a loss report
     /// from before it starts past it.
@@ -1003,7 +1003,7 @@ impl Open {
             }
         }
         if let Some(to) = to {
-            self.dio_end = self.dio_end.max(to);
+            self.dio_end = self.dio_end.max(to + 1);
         }
         self.dio_start = Some(to.map_or(self.base, |to| to.max(self.base)));
         for item in std::mem::take(&mut self.early) {
@@ -1133,8 +1133,14 @@ impl Open {
         // The range is measured with each pair, so it is known to the last one's end, before the
         // pairs lost after it.
         let range_end = self.last_sample.map_or(end, |t| t + self.period);
+        // Every edge up to a message's last pair comes before the next message or the end. Without
+        // the end, an edge past the latest promise may not have come.
+        let dio_end = match self.reason {
+            Some(_) => end,
+            None => self.dio_end.max(self.promised + 1),
+        };
         let mut ends = vec![range_end; 2];
-        ends.resize(2 + self.pins.len(), end);
+        ends.resize(2 + self.pins.len(), dio_end);
         let mut extra = BTreeMap::new();
         extra.insert("end_reason".into(), end_reason(self.reason));
         extra.insert("markers".into(), self.markers.to_string());

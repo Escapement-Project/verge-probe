@@ -177,6 +177,10 @@ fn write(mut sink: Sink, markers: bool, receive: &mpsc::Receiver<Message>) -> Re
     let mut converter: Option<Converter> = None;
     let mut next_sequence = None;
     let mut held: Vec<Sample> = Vec::new();
+    let mut pins = 0;
+    // The time every edge up to which has come: the last pair written, or a later edge or loss.
+    let mut dio_known: Option<u64> = None;
+    let mut ended = false;
     let mut dropped_markers = false;
     for message in receive {
         match message {
@@ -189,6 +193,7 @@ fn write(mut sink: Sink, markers: bool, receive: &mpsc::Receiver<Message>) -> Re
                 }
                 sink.begin_with_dio_gaps(header.whole_rate(), header.dio_mask, header.dio_levels)?;
                 next_sequence = Some(header.first_sequence);
+                pins = header.dio_mask;
                 converter = Some(Converter::new(&header));
             }
             Message::DioHeader(_) => return Err(RecordError::DioOnly),
@@ -204,18 +209,28 @@ fn write(mut sink: Sink, markers: bool, receive: &mpsc::Receiver<Message>) -> Re
                 }
                 next_sequence = Some(pairs.first_sequence.wrapping_add(pairs.pairs.len() as u32));
                 converter.add_message(&pairs);
+                dio_known = dio_known.max(held.last().map(|sample| sample.time_ns));
                 sink.samples(&std::mem::replace(&mut held, converter.take_samples()))?;
             }
             _ if converter.is_none() => {}
-            Message::Edges(edges) => sink.edges(edges.edges),
-            Message::DioLost(lost) => sink.dio_lost(&lost),
+            Message::Edges(edges) => {
+                dio_known = dio_known.max(edges.edges.last().map(|edge| edge.time_ns));
+                sink.edges(edges.edges);
+            }
+            Message::DioLost(lost) => {
+                dio_known = dio_known.max(Some(lost.to_ns));
+                sink.dio_lost(&lost);
+            }
             Message::Markers(message) => {
                 if !sink.markers(&message)? && !dropped_markers {
                     dropped_markers = true;
                     tracing::warn!("markers are not recorded: the output is not a regular file");
                 }
             }
-            Message::End(_) => break,
+            Message::End(_) => {
+                ended = true;
+                break;
+            }
             Message::DioTime(_) => {}
         }
     }
@@ -223,6 +238,13 @@ fn write(mut sink: Sink, markers: bool, receive: &mpsc::Receiver<Message>) -> Re
     if let Some(converter) = converter.as_mut() {
         converter.end();
         held.extend(converter.take_samples());
+    }
+    // Without the stream's end, an edge among the pairs still held may not have come.
+    if !ended
+        && pins != 0
+        && let Some(known) = dio_known.or(held.first().map(|sample| sample.time_ns))
+    {
+        sink.dio_state(known.saturating_add(1), None);
     }
     sink.samples(&held)?;
     sink.finish()

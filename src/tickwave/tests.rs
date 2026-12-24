@@ -1823,6 +1823,86 @@ fn an_edge_at_a_lone_first_pair_comes_after_the_first_gap() {
     assert_eq!(d.edges[FIRST_DIO], [5_000 * p]);
 }
 
+/// Where the pins' known levels end, in the recording's ticks.
+fn dio_end(d: &Decoded) -> i64 {
+    let ChannelKind::Digital { end, .. } = d.header.channels[FIRST_DIO].data else {
+        panic!("digital");
+    };
+    end
+}
+
+/// A stream that stops without its end can have left out edges past its latest promise, so the pins
+/// are known to there, or to a later edge or loss that came. Its end says that all came.
+#[test]
+fn a_stream_that_stops_knows_its_pins_as_far_as_its_edges_have_come() {
+    let p = P as i64;
+    let edge = |at: u64| Message::Edges(Edges::new_at(vec![(at, 0)]));
+    let loss = |to: u64| {
+        Message::DioLost(DioLost {
+            from_ns: ns(5_010 * P),
+            to_ns: ns(to),
+            levels: 0,
+        })
+    };
+    // The messages' last pairs: 5,009, 5,019 and 5,029.
+    for (dio, sent, known_to) in [
+        (edge(5_012 * P), 3, 5_009 * p),
+        (edge(5_015 * P), 4, 5_015 * p),
+        (loss(5_016 * P), 4, 5_016 * p),
+        (edge(5_012 * P), 5, 5_019 * p),
+    ] {
+        let messages = attached(10, dio);
+        let d = decode(&encode(&messages[..sent]));
+        assert_eq!(dio_end(&d), known_to + 1, "{sent} messages");
+        let whole = decode(&encode(&messages));
+        assert_eq!(dio_end(&whole), 4_998 * p + whole.header.length);
+    }
+    // One message promises nothing: the pins are known as the stream began, where its first gap
+    // ends.
+    let d = decode(&encode(&attached(10, edge(0))[..2]));
+    assert_eq!(spans(&d.gaps[FIRST_DIO]), [(4_998 * p, 5_000 * p, true)]);
+    assert_eq!(dio_end(&d), 5_000 * p + 1);
+}
+
+/// An export reads the pins as unknown past where a stopped stream's are known, also where it
+/// starts past there.
+#[test]
+fn an_export_of_a_stopped_stream_ends_its_pins_where_they_are_known() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let messages = attached(10, Message::Edges(Edges::new_at(vec![(5_012 * P, 0)])));
+    let recording = Recording::open(
+        std::sync::Arc::new(encode(&messages[..5])),
+        Cache::new(64 << 20),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let pins = |name: &str, from: u64| -> Vec<(String, String)> {
+        let path = dir.path().join(name);
+        // Tick 0 is where the stream was asked for.
+        let from = (from - 4_998) as i64 * P as i64;
+        export(&recording, &path, true, from..i64::MAX / 4, &cancel).unwrap();
+        csv_table(&path)[1..]
+            .iter()
+            .map(|row| (row[0].clone(), row[5..].join("/")))
+            .collect()
+    };
+    let row = |sequence: &str, pins: &str| (sequence.to_owned(), pins.to_owned());
+    let all = pins("all.csv", 5_011);
+    assert_eq!(
+        all[..3],
+        [row("5011", "1/0"), row("", "0/0"), row("5012", "0/0")]
+    );
+    assert_eq!(
+        all[9..12],
+        [row("5019", "0/0"), row("", "/1"), row("5020", "/1")]
+    );
+    assert!(all[12..].iter().all(|(_, pins)| pins == "/1"), "{all:?}");
+    let late = pins("late.csv", 5_022);
+    assert_eq!(late[0], row("5022", "/1"));
+    assert_eq!(late.len(), 8);
+}
+
 /// A recording laid out as the Recorder lays one out, its pairs `period` apart and `phase` past
 /// their ticks.
 fn laid_out(period: Ratio, phase: Option<Ratio>) -> Vec<u8> {

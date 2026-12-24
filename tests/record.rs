@@ -333,6 +333,66 @@ fn edges_after_their_pairs_land_among_them() {
     );
 }
 
+/// A stream that stops without its end can have left out edges among its last message's pairs, so
+/// the pins read as unknown past the message before it, or a later edge that came.
+#[test]
+fn a_stopped_streams_last_pairs_have_unknown_pins() {
+    let edge_at = |time_ns| Edges::new(0, vec![edge(time_ns, 0x01)]).to_bytes();
+    let pins = |messages: &[Vec<u8>]| -> Vec<String> {
+        csv_of(messages)[1..]
+            .iter()
+            .map(|line| {
+                let fields: Vec<&str> = line.split(',').collect();
+                format!("{}@{}={}", fields[0], fields[1], fields[5..].join("/"))
+            })
+            .collect()
+    };
+    let begun = [header(0x01, 0x00), pairs(1, 2), pairs(3, 2)];
+    assert_eq!(
+        pins(&begun),
+        [
+            "1@0=0/0",
+            "2@1000000=0/0",
+            "@1000001=/1",
+            "3@2000000=/1",
+            "4@3000000=/1",
+        ]
+    );
+    let mut moved = begun.to_vec();
+    moved.push(edge_at(2_500_000));
+    assert_eq!(
+        pins(&moved)[2..],
+        [
+            "3@2000000=0/0",
+            "@2500000=1/0",
+            "@2500001=/1",
+            "4@3000000=/1",
+        ]
+    );
+    let mut lost = begun.to_vec();
+    lost.push(
+        DioLost {
+            from_ns: 1_500_000,
+            to_ns: 2_500_000,
+            levels: 0x01,
+        }
+        .to_bytes(),
+    );
+    assert_eq!(
+        pins(&lost)[2..],
+        [
+            "@1500000=/1",
+            "3@2000000=/1",
+            "@2500000=1/0",
+            "@2500001=/1",
+            "4@3000000=/1",
+        ]
+    );
+    assert_eq!(pins(&begun[..2]), ["1@0=0/0", "@1=/1", "2@1000000=/1"]);
+    // Without pins there is nothing to say of them.
+    assert_eq!(pins(&[header(0, 0), pairs(1, 1)]), ["1@0="]);
+}
+
 /// A sigrok session or CSV records energy, so a DIO stream alone is refused; the writer stops and
 /// says why.
 #[test]
