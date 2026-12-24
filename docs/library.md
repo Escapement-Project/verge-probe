@@ -534,6 +534,14 @@ stop needs. `stop_running_energy_capture` stops whatever capture runs, by its id
 capture another host starts meanwhile runs on. `read_energy_calibration` gives the points each
 current range was calibrated at.
 
+`monitor_energy` runs in the thread that calls it, and returns once your code stops it. A program
+with a window should give it a thread of its own.
+
+A capture switches between the Pro's two current ranges by itself. To hold the next one on the high
+range, call `set_energy_ranges(EnergyRanges::High)` before you start it. [Energy readings in
+detail](https://github.com/Escapement-Project/verge/blob/HEAD/docs/energy.md#the-two-current-ranges)
+says what each costs.
+
 ## Recording a stream
 
 On a Pro, the probe also streams every sample it measures through Verge Aux, with the DIO pins'
