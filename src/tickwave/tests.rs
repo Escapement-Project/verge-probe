@@ -2025,17 +2025,40 @@ fn a_directorys_recordings_are_listed_and_a_cut_off_one_is_finished_by_compactin
     assert!(recordings(&dir.path().join("none")).unwrap().is_empty());
 }
 
-/// Sends a stream through a recorder, waiting out its bounded queue.
+/// Sends a stream through a recorder.
 fn record(path: &Path, messages: &[Message]) -> Recorder {
     let mut recorder = Recorder::create(path, Context::default()).unwrap();
     for message in messages {
-        // The recorder's queue is bounded; it is behind while its thread catches up.
-        while let Err(error) = recorder.send(message.clone()) {
-            assert!(matches!(error, Error::Behind), "{error}");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        recorder.send(message.clone()).unwrap();
     }
     recorder
+}
+
+/// A disk that stalls costs memory, not the recording: what came meanwhile is in the file.
+#[test]
+fn a_stalled_disk_loses_nothing() {
+    let messages = stream(Shape {
+        messages: 2_000,
+        ..shapes()[13]
+    });
+    // The same name in two directories: the file's name is part of what it holds.
+    let (one, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let stalled = one.path().join("recorded.tickwave");
+    let mut recorder = Recorder::create(&stalled, Context::default()).unwrap();
+    let snapshots = recorder.snapshots();
+    // The writer takes this lock at every message, so it stops here as it would in a write.
+    let disk = snapshots.lock().unwrap();
+    for message in &messages {
+        recorder.send(message.clone()).unwrap();
+    }
+    drop(disk);
+    recorder.finish().unwrap();
+    let steady = other.path().join("recorded.tickwave");
+    record(&steady, &messages).finish().unwrap();
+    assert_eq!(
+        std::fs::read(&stalled).unwrap(),
+        std::fs::read(&steady).unwrap()
+    );
 }
 
 /// An ended recorder finishes its file on its own thread: once it says it has, the file is whole

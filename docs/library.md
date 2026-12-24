@@ -616,9 +616,8 @@ the recording.
 The writer writes a tickwave recording as it goes, at least once a second, so a crash loses little.
 `finish` rewrites it with full-size blocks. If your tool stops before `finish`, `tickwave::compact`
 recovers what was written. `tickwave::Recorder` is the tickwave writer alone, with a snapshot of
-what is written for a view in the same program. Its queue holds 256 messages. When the disk falls
-that far behind, `send` fails the recording rather than let memory grow. `Format::named_by` gives
-the format a file's extension names. A sigrok session or CSV records an energy stream only.
+what is written for a view in the same program. `Format::named_by` gives the format a file's
+extension names. A sigrok session or CSV records an energy stream only.
 
 `start_dio` starts the DIO stream of a board without energy capture, over
 `pro::open_aux(&bus, &unit, Feature::Dio)`. Its first message is a `Message::DioHeader`, its end

@@ -75,9 +75,7 @@ impl Writer {
     pub fn create(path: &Path, format: Format, context: Context) -> Result<Writer> {
         let inner = match format {
             #[cfg(feature = "tickwave")]
-            Format::Tickwave => {
-                Inner::Tickwave(crate::tickwave::Recorder::create_unbounded(path, context)?)
-            }
+            Format::Tickwave => Inner::Tickwave(crate::tickwave::Recorder::create(path, context)?),
             #[cfg(not(feature = "tickwave"))]
             Format::Tickwave => {
                 let _ = context;

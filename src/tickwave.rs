@@ -92,9 +92,6 @@ pub enum Error {
     Cancelled,
     #[error("the recording is closed")]
     Closed,
-    /// The recorder's queue filled: the disk cannot keep up with the stream.
-    #[error("the recorder's disk writer fell behind the stream")]
-    Behind,
     #[error("the recorder's disk writer stopped")]
     Stopped,
     #[error("the recorder's disk writer panicked")]
