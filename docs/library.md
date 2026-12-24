@@ -455,6 +455,16 @@ has the pins and the clock ranges. [`examples/pro_bridges.rs`](../examples/pro_b
 both bridges and the DIO pins on a Pro of your own. Its SPI check needs J19 pin 3 wired to pin 5,
 and its I2C check a device you know is on the bus.
 
+```sh
+cargo run --example pro_bridges -- EVF2551AD5 --spi
+cargo run --example pro_bridges -- EVF2551AD5 --dio
+cargo run --example pro_bridges -- EVF2551AD5 --i2c 0x50
+cargo run --example pro_bridges -- EVF2551AD5 --energy
+```
+
+The I2C check only reads, and `--energy` watches the current for five seconds. None of them changes
+the Pro's supply.
+
 ## Reading energy
 
 `monitor_energy` starts a capture, hands your code each new reading it polls, and stops the capture
