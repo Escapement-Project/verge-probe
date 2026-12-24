@@ -129,6 +129,9 @@ pub enum ArmError {
     /// `image` follows "the image": what [`board::image_is_for`] says.
     #[error("the batch takes the {board}, and the image {image}")]
     NotForBoard { board: Board, image: String },
+    /// See [`ImageVersion::Foreign`]: a batch installs none, whoever insists.
+    #[error("the image is neither Verge nor NXP's firmware")]
+    Foreign,
     #[error(transparent)]
     Image(#[from] ImageError),
 }
@@ -173,8 +176,10 @@ impl Armed {
 /// [`Armed::check`], for an image not armed yet.
 pub fn check(filter: &Filter, image: &Image, version: &ImageVersion) -> Result<(), ArmError> {
     filter.check_version(version)?;
-    if version.is_stock() {
-        return Ok(());
+    match version {
+        ImageVersion::Stock(_) => return Ok(()),
+        ImageVersion::Foreign => return Err(ArmError::Foreign),
+        ImageVersion::Ours(_) | ImageVersion::Unknown => {}
     }
     let boards = image.boards()?;
     if boards.contains(&filter.board) {
@@ -204,7 +209,10 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
             return Verdict::Skip("an MCU-Link mini, which verge does not work with".into());
         }
         State::JLink => {
-            return Verdict::Skip("runs J-Link firmware, which needs the ISP jumper".into());
+            return Verdict::Skip(format!(
+                "runs J-Link firmware, which needs the {}",
+                unit.hardware().isp_jumper()
+            ));
         }
         State::Unreadable { reason, .. } => {
             return Verdict::Skip(format!("it could not be asked what it runs: {reason}"));
@@ -325,9 +333,11 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
     let offer = paths::offer(unit, std::slice::from_ref(unit));
     match offer.best() {
         Some(Path::OursJumperFree | Path::StockJumperFree) => Verdict::Take,
-        Some(Path::Jumper) => {
-            Verdict::Skip(format!("needs the ISP jumper. {}", offer.notes.join(" ")))
-        }
+        Some(Path::Jumper) => Verdict::Skip(format!(
+            "needs the {}. {}",
+            unit.hardware().isp_jumper(),
+            offer.notes.join(" ")
+        )),
         _ => Verdict::Skip(offer.notes.join(" ")),
     }
 }

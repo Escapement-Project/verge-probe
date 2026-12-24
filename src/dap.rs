@@ -3,6 +3,7 @@
 //! One command per packet; a reply's first byte echoes the command id, except that a firmware
 //! answers a command it does not know with `ID_DAP_Invalid` (`0xFF`).
 
+use crate::board::ISP_JUMPERS;
 use crate::version::StockVersion;
 
 pub const DAP_INFO: u8 = 0x00;
@@ -228,13 +229,15 @@ pub fn identify(link: &mut dyn DapLink) -> Result<Option<Ours>, DapError> {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EntryError {
     #[error(
-        "NXP's firmware V{0} predates the jumper-free update (V3.122 and later); use the ISP jumper"
+        "NXP's firmware V{0} predates the jumper-free update (V3.122 and later); use the ISP jumper ({jumpers})",
+        jumpers = ISP_JUMPERS
     )]
     StockTooOld(StockVersion),
     #[error("NXP's firmware did not say which version it is, so it gets no update request")]
     StockVersionUnknown,
     #[error(
-        "NXP's firmware answered the update request with {0}, not 81 00 01; use the ISP jumper"
+        "NXP's firmware answered the update request with {0}, not 81 00 01; use the ISP jumper ({jumpers})",
+        jumpers = ISP_JUMPERS
     )]
     StockRefused(String),
     #[error("daplink-rs did not restart into its bootloader: {0}")]

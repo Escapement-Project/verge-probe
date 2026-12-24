@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use mboot::McuBoot;
 
-use crate::board::Board;
+use crate::board::{Board, ISP_JUMPERS};
 use crate::bus::{Bus, BusError, UsbDevice};
 use crate::dap::{self, DapLink, EntryError, LinkError};
 use crate::daplink_rs;
@@ -53,7 +53,7 @@ pub enum UpdateError {
     /// Stock or daplink-rs did not take its own request to restart into the bootloader.
     #[error(transparent)]
     Entry(#[from] EntryError),
-    #[error("Verge did not take the bootloader request ({0}). Use the ISP jumper")]
+    #[error("Verge did not take the bootloader request ({0}). Use the ISP jumper ({jumpers})", jumpers = ISP_JUMPERS)]
     OursEntry(LinkError),
     #[error(transparent)]
     Isp(#[from] IspError),
@@ -62,12 +62,14 @@ pub enum UpdateError {
     /// A command for a unit in ISP mode found none. A running unit may enter it without the
     /// jumper, which the front end can say.
     #[error(
-        "no probe is in ISP mode. Fit the ISP jumper, then plug the probe in: the bootloader reads the pin as it starts, so a jumper fitted afterwards does nothing"
+        "no probe is in ISP mode. Fit the ISP jumper ({jumpers}), then plug the probe in: the bootloader reads the pin as it starts, so a jumper fitted afterwards does nothing",
+        jumpers = ISP_JUMPERS
     )]
     NoneInIsp,
     #[error(
-        "the probe did not come back as its bootloader within {} s. Use the ISP jumper",
-        .0.as_secs()
+        "the probe did not come back as its bootloader within {} s. Use the ISP jumper ({jumpers})",
+        .0.as_secs(),
+        jumpers = ISP_JUMPERS
     )]
     NoBootloader(Duration),
     #[error(
@@ -76,8 +78,9 @@ pub enum UpdateError {
     )]
     RomSilent { waited: Duration, last: String },
     #[error(
-        "the probe did not come back within {} s of the reset. If it stays away, fit the ISP jumper and flash it again",
-        .0.as_secs()
+        "the probe did not come back within {} s of the reset. If it stays away, fit the ISP jumper ({jumpers}) and flash it again",
+        .0.as_secs(),
+        jumpers = ISP_JUMPERS
     )]
     NoReturn(Duration),
     #[error(
@@ -695,8 +698,9 @@ pub fn install<B: Bus>(
             update_unless(bus, unit, payload, timing, progress, cancel, stop)
         }
         Some(Path::Jumper) => Err(UpdateError::Refused(format!(
-            "this probe cannot be updated without the jumper now. {} To use the jumper: unplug the probe, fit the ISP jumper, plug it back in, and flash it with an image built for {}. In ISP mode nothing can check the board",
+            "this probe cannot be updated without the jumper now. {} To use the jumper: unplug the probe, fit the {}, plug it back in, and flash it with an image built for {}. In ISP mode nothing can check the board",
             offer.notes.join(" "),
+            unit.hardware().isp_jumper(),
             match unit.hardware() {
                 Hardware::Unknown => "it".to_owned(),
                 known => known.to_string(),

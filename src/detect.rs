@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::board::Board;
+use crate::board::{Board, ISP_JUMPERS};
 use crate::bus::{Bus, BusError, UsbDevice};
 use crate::dap::{self, DapError, Identity, Ours};
 use crate::daplink_rs;
@@ -155,6 +155,16 @@ pub enum Hardware {
 }
 
 impl Hardware {
+    /// "ISP jumper", with which jumper that is, to follow "the" in a sentence.
+    #[must_use]
+    pub fn isp_jumper(&self) -> String {
+        match self {
+            Hardware::Board(board) => format!("ISP jumper ({})", board.isp_jumper()),
+            Hardware::Other(_) => "ISP jumper".to_owned(),
+            Hardware::Unknown => format!("ISP jumper ({ISP_JUMPERS})"),
+        }
+    }
+
     /// The board in stock's USB product string, which LinkServer's Readme gives as
     /// `MCU-LINK [Pro|MR|on-board|<board>] (r<RRR>) CMSIS-DAP V<V>.<BBB>`. The plain board has
     /// nothing between `MCU-LINK` and `(r`.

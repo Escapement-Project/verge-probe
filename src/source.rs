@@ -28,8 +28,11 @@ pub enum ImageVersion {
     /// A release of ours, by its tag.
     Ours(String),
     Stock(crate::version::StockVersion),
-    /// A file: nothing says which build it is. It counts as ours.
+    /// A file of ours, by its board declaration: nothing says which build it is.
     Unknown,
+    /// A file that is neither ours, by its declaration, nor stock's, by its name: another firmware
+    /// for the probe, or a program meant for the user's own chip. Only [`load`]'s `force` lets it on.
+    Foreign,
 }
 
 impl ImageVersion {
@@ -94,6 +97,11 @@ pub enum LoadError {
         "{path} is NXP's firmware for the MCU-Link mini, and verge does not work with the mini"
     )]
     Mini { path: String },
+    /// See [`ImageVersion::Foreign`].
+    #[error(
+        "{path} is neither Verge nor NXP's firmware, and it would replace the probe's own firmware. To load a program onto your own chip, use a debugger, such as probe-rs, through the probe"
+    )]
+    Foreign { path: String },
     #[error("{name}: {error}")]
     Image { name: String, error: ImageError },
 }
@@ -149,9 +157,25 @@ pub fn check_unit(unit: Option<&Unit>, source: &Source) -> Result<(), LoadError>
     }
 }
 
+/// Whether the file at `path` may go on a probe at all: ours and stock's may, and another only with
+/// `force`, since it is most likely a program for the user's own chip.
+pub fn check_file(
+    path: &std::path::Path,
+    version: &ImageVersion,
+    force: bool,
+) -> Result<(), LoadError> {
+    if *version == ImageVersion::Foreign && !force {
+        return Err(LoadError::Foreign {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Whether `image` may go on `unit`. Stock's own image, as `version` says it is, goes anywhere
-/// stock runs. Anything else is ours, a release or a file, and goes only on a board its
-/// declaration names, or the standalone MCU-Link where it declares none.
+/// stock runs. Ours, a release or a file, goes only on a board its declaration names, or the
+/// standalone MCU-Link where a release declares none. Nothing says which boards a foreign image is
+/// for: [`check_file`] is what holds it back.
 ///
 /// A unit that does not say which board it is passes: one in ISP mode, under
 /// [`crate::paths::ISP_IDENTITY_WARNING`], and a running one under [`board_unknown`], which the
@@ -167,6 +191,7 @@ pub fn check_board(
     match unit.hardware() {
         Hardware::Unknown => Ok(()),
         Hardware::Other(board) => Err(LoadError::OtherBoard { board }),
+        Hardware::Board(_) if *version == ImageVersion::Foreign => Ok(()),
         Hardware::Board(on) => {
             let image_error = |error| LoadError::Image {
                 name: "the image".into(),
@@ -184,6 +209,21 @@ pub fn check_board(
     }
 }
 
+/// What the question before a flash says of the image: the boards an image of ours is built for, or
+/// that it is none of ours. `None` for stock's own, which goes on any board.
+pub fn built_for(image: &Image, version: &ImageVersion) -> Result<Option<String>, ImageError> {
+    Ok(match version {
+        ImageVersion::Stock(_) => None,
+        ImageVersion::Foreign => Some(
+            "The image is neither Verge nor NXP's firmware, so nothing says that a probe runs it."
+                .to_owned(),
+        ),
+        ImageVersion::Ours(_) | ImageVersion::Unknown => {
+            Some(format!("The image {}.", board::image_is_for(image)?))
+        }
+    })
+}
+
 /// What the question before putting an image of ours on `unit` has to say when the unit runs a
 /// firmware that does not say which board it is. `None` where the board is known, and for a unit
 /// in ISP mode, whose question says [`crate::paths::ISP_IDENTITY_WARNING`] instead.
@@ -198,10 +238,10 @@ pub fn board_unknown(unit: &Unit) -> Option<&'static str> {
     )
 }
 
-/// Loads the image `source` names. Refuses an image of ours for a unit it is not built for. For a
-/// release, refuses one `unit` already runs or is ahead of unless `force`, before anything is
-/// downloaded; then takes it from the cache or downloads it, as `download` allows
-/// ([`GitHub::download`]).
+/// Loads the image `source` names. Refuses an image of ours for a unit it is not built for, and a
+/// file that is neither ours nor stock's unless `force` ([`check_file`]). For a release, refuses one
+/// `unit` already runs or is ahead of unless `force`, before anything is downloaded; then takes it
+/// from the cache or downloads it, as `download` allows ([`GitHub::download`]).
 pub fn load<H: Http>(
     source: &Source,
     github: &GitHub<H>,
@@ -217,7 +257,9 @@ pub fn load<H: Http>(
         }
         Source::File(path) => {
             check_unit(unit, source)?;
-            load_file(path)?
+            let loaded = load_file(path)?;
+            check_file(path, &loaded.version, force)?;
+            loaded
         }
         Source::Stock(dir) => load_stock(dir.as_ref())?,
     };
@@ -338,6 +380,9 @@ pub fn flash_command(source: &Source, version: &ImageVersion) -> String {
         (Source::Release(_), ImageVersion::Ours(tag)) => format!("verge isp flash --release {tag}"),
         (Source::Release(Some(tag)), _) => format!("verge isp flash --release {tag}"),
         (Source::Release(None), _) => "verge isp flash --release".to_owned(),
+        (Source::File(path), ImageVersion::Foreign) => {
+            format!("verge isp flash --force --file {}", shell_word(path))
+        }
         (Source::File(path), _) => format!("verge isp flash --file {}", shell_word(path)),
         (Source::Stock(Some(dir)), _) => format!("verge isp flash --stock {}", shell_word(dir)),
         (Source::Stock(None), _) => "verge isp flash --stock".to_owned(),
@@ -371,8 +416,9 @@ fn shell_word(path: &std::path::Path) -> String {
     }
 }
 
-/// An image file. LinkServer's files are known by their names: NXP's firmware for the
-/// MCU-Link and the Pro goes on any board, as with [`Source::Stock`], and the mini's is refused.
+/// An image file, and what it is. LinkServer's files are known by their names: NXP's firmware for
+/// the MCU-Link and the Pro goes on any board, as with [`Source::Stock`], and the mini's is refused.
+/// Ours are known by their board declarations. [`check_file`] judges the rest.
 pub fn load_file(path: &std::path::Path) -> Result<Loaded, LoadError> {
     let file_name = path
         .file_name()
@@ -384,10 +430,12 @@ pub fn load_file(path: &std::path::Path) -> Result<Loaded, LoadError> {
         });
     }
     let image = from_file(path)?;
-    image.check_for_mculink().map_err(|error| LoadError::File {
+    let file_error = |error| LoadError::File {
         path: path.display().to_string(),
         error,
-    })?;
+    };
+    image.check_for_mculink().map_err(file_error)?;
+    let declared = image.declaration().map_err(file_error)?.is_some();
     let (name, version) = match stock::version_of(&file_name) {
         Some(version) => (
             format!("NXP's firmware V{version} from {}", path.display()),
@@ -395,7 +443,11 @@ pub fn load_file(path: &std::path::Path) -> Result<Loaded, LoadError> {
         ),
         None => (
             format!("{} ({})", path.display(), image.format),
-            ImageVersion::Unknown,
+            if declared {
+                ImageVersion::Unknown
+            } else {
+                ImageVersion::Foreign
+            },
         ),
     };
     Ok(Loaded {

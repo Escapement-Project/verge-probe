@@ -47,6 +47,16 @@ impl Board {
         }
     }
 
+    /// Its ISP jumper, as the board's print names it. The two boards number their jumpers apart: J4
+    /// on the standalone MCU-Link turns its serial port off.
+    #[must_use]
+    pub fn isp_jumper(self) -> &'static str {
+        match self {
+            Board::McuLink => "J3",
+            Board::McuLinkPro => "J4",
+        }
+    }
+
     /// Its name with its article, for a sentence.
     #[must_use]
     pub fn a(self) -> &'static str {
@@ -70,6 +80,9 @@ impl fmt::Display for Board {
     }
 }
 
+/// Which jumper the ISP jumper is, where nothing says which board a unit is.
+pub const ISP_JUMPERS: &str = "J3 on a standalone MCU-Link, J4 on an MCU-Link Pro";
+
 /// The boards an image runs on, to follow "built for" in a sentence: "the standalone MCU-Link
 /// only", or "the standalone MCU-Link and the MCU-Link Pro".
 #[must_use]
@@ -83,8 +96,8 @@ pub fn built_for(boards: &[Board]) -> String {
 }
 
 /// What `image` says about its boards, to follow "the image" in a sentence: "is built for the
-/// MCU-Link Pro only". An image with no declaration runs on the standalone MCU-Link only, as a
-/// Verge image; the clause says that is what verge takes it for.
+/// MCU-Link Pro only". A release with no declaration runs on the standalone MCU-Link only, and the
+/// clause says that is what verge takes it for.
 pub fn image_is_for(image: &Image) -> Result<String, ImageError> {
     Ok(match image.declaration()? {
         Some(_) => format!("is built for {}", built_for(&image.boards()?)),
