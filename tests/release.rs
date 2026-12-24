@@ -794,6 +794,9 @@ fn an_image_of_ours_goes_only_on_a_board_it_declares() {
                 &mut Quiet,
             );
             match (&result, &refused) {
+                // Nothing vouches for a file that declares nothing; a release has its signature.
+                (Err(LoadError::Foreign { .. }), _)
+                    if boards.is_none() && matches!(source, Source::File(_)) => {}
                 (Ok(_), None) => {}
                 (Err(error), Some(expected)) if error.to_string() == expected.to_string() => {}
                 _ => panic!("{case}, {source:?}: {:?}", result.map(|l| l.name)),
@@ -801,6 +804,55 @@ fn an_image_of_ours_goes_only_on_a_board_it_declares() {
         }
         std::fs::remove_file(&file).unwrap();
     }
+}
+
+/// A file that is neither ours nor stock's, such as a program for the user's own chip, replaces no
+/// probe's firmware unless forced, in ISP mode too, where nothing tells the board. Forced, it goes
+/// on a board this tool knows. Under one of LinkServer's names it is stock's.
+#[test]
+fn a_file_that_is_no_firmware_for_a_probe_is_refused_unless_forced() {
+    let dir = std::env::temp_dir().join(format!("verge-foreign-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bytes = image_bytes("v0.3.0");
+    let blinky = dir.join("blinky.s19");
+    let stock = dir.join("MCU-LINK_CMSIS-DAP_V3_172.s19");
+    std::fs::write(&blinky, &bytes).unwrap();
+    std::fs::write(&stock, &bytes).unwrap();
+    let http = SimHttp::new(repo());
+    let load =
+        |file: &std::path::Path, unit: Option<&escapement_verge_probe::detect::Unit>, force| {
+            source::load(
+                &Source::File(file.to_owned()),
+                &github(&http),
+                unit,
+                force,
+                Download::CachedOnly,
+                &mut Quiet,
+            )
+        };
+    for scenario in ["ours", "pro", "isp"] {
+        let unit = detect(&SimBus::scenario(scenario).unwrap())
+            .unwrap()
+            .remove(0);
+        let refused = load(&blinky, Some(&unit), false).unwrap_err();
+        assert!(
+            matches!(refused, LoadError::Foreign { .. }),
+            "{scenario}: {refused}"
+        );
+        assert!(load(&blinky, Some(&unit), true).is_ok(), "{scenario}");
+        assert!(load(&stock, Some(&unit), false).is_ok(), "{scenario}");
+    }
+    assert!(load(&blinky, None, false).is_err());
+
+    let bus = SimBus::default();
+    let unit = bus.add_ours("v0.2.0");
+    bus.set_board(unit, escapement_verge_probe::dap::Ours::BOARD_ON_BOARD);
+    let on_board = detect(&bus).unwrap().remove(0);
+    assert!(matches!(
+        load(&blinky, Some(&on_board), true),
+        Err(LoadError::OtherBoard { .. })
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A board no image of ours can name is refused before anything is downloaded, and stock's own

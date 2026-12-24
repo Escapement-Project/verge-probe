@@ -116,12 +116,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `load` checks a Verge image against the probe before anything is sent. It refuses an image that
-doesn't declare the probe's board, and a release the probe runs already unless you pass `true` for
-`force`. A release is signed, and `load` checks the signature and the checksum. `Download::Agreed`
-says the user agreed to the download; `CachedOnly` takes a copy kept from an earlier download, or
-fails. `source::load_asking` asks a closure of yours first, and only where a download is needed.
-`Quiet` reports no progress. `Progress` is the trait to implement for a bar of your own: it hears
-each step, such as erasing and writing, and how far each has got.
+doesn't declare the probe's board. Unless you pass `true` for `force`, it also refuses a release the
+probe runs already, and a file that is neither Verge nor NXP's firmware. A release is signed, and
+`load` checks the signature and the checksum. `Download::Agreed` says the user agreed to the download;
+`CachedOnly` takes a copy kept from an earlier download, or fails. `source::load_asking` asks a
+closure of yours first, and only where a download is needed. `Quiet` reports no progress. `Progress`
+is the trait to implement for a bar of your own: it hears each step, such as erasing and writing, and
+how far each has got.
 
 The `Cancel` is how another thread stops an update. `install` takes two: the first stops it at the
 next safe point, and the second only before anything is sent. `UpdateError::Cancelled` says what a

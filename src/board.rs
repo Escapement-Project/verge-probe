@@ -96,8 +96,8 @@ pub fn built_for(boards: &[Board]) -> String {
 }
 
 /// What `image` says about its boards, to follow "the image" in a sentence: "is built for the
-/// MCU-Link Pro only". An image with no declaration runs on the standalone MCU-Link only, as a
-/// Verge image; the clause says that is what verge takes it for.
+/// MCU-Link Pro only". A release with no declaration runs on the standalone MCU-Link only, and the
+/// clause says that is what verge takes it for.
 pub fn image_is_for(image: &Image) -> Result<String, ImageError> {
     Ok(match image.declaration()? {
         Some(_) => format!("is built for {}", built_for(&image.boards()?)),

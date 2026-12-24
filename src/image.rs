@@ -36,7 +36,8 @@ const DECLARATION_LEN: usize = 16;
 /// | 12 | 4 | boards: bit n set means the image runs on board n, numbered as [`Board::number`] |
 ///
 /// Fields are only ever appended, and each is read only from the format that added it on. An image
-/// with no declaration runs on the plain MCU-Link only, as every image built before it did.
+/// of ours with no declaration runs on the plain MCU-Link only. A file with none is not taken for
+/// ours ([`crate::source::ImageVersion::Foreign`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Declaration {
     /// Where the record starts.
@@ -219,7 +220,8 @@ impl Image {
     /// Refuses an image that cannot be an MCU-Link firmware: bytes outside the flash it may use,
     /// or a vector table that would not start.
     ///
-    /// This catches the wrong file, not a wrong firmware: any Cortex-M image for this part passes.
+    /// This catches the wrong file, not a wrong firmware: any Cortex-M image for this part passes,
+    /// and so does a small program for another chip whose flash starts at 0.
     pub fn check_for_mculink(&self) -> Result<(), ImageError> {
         let start = self.chunks.first().map_or(0, |chunk| chunk.address);
         let end = self.chunks.last().map_or(0, Chunk::end);

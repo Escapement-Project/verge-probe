@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use escapement_verge_probe::batch::{
-    Armed, Batch, Board, Entry, Filter, Observer, OursFilter, Record, Settled, Status, StockFilter,
-    Verdict, judge,
+    ArmError, Armed, Batch, Board, Entry, Filter, Observer, OursFilter, Record, Settled, Status,
+    StockFilter, Verdict, judge,
 };
 use escapement_verge_probe::bus::{BusError, UsbDevice};
 use escapement_verge_probe::dap::{LinkError, Ours};
@@ -1387,6 +1387,21 @@ fn the_tally_counts_each_unit_once_by_how_it_ended() {
     assert_eq!(results, [Settled::Updated, Settled::Current]);
     let tally = batch.tally();
     assert_eq!((tally.updated, tally.current), (1, 0), "{tally}");
+}
+
+/// A program for some other chip never goes onto a line of probes.
+#[test]
+fn a_batch_does_not_arm_with_a_file_that_is_no_firmware_for_a_probe() {
+    let foreign = Armed {
+        version: ImageVersion::Foreign,
+        source: Source::File("blinky.s19".into()),
+        ..release()
+    };
+    let any = Filter {
+        ours: OursFilter::Any,
+        ..filter()
+    };
+    assert!(matches!(foreign.check(&any), Err(ArmError::Foreign)));
 }
 
 /// A file has no version, so a unit back on its port running ours cannot be told current by the
