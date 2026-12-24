@@ -406,11 +406,8 @@ empty change only reads, and still says when J15 turned the pins off. `dio::name
 `DIO0, DIO3` and `0,dio3`.
 
 `access_dio(mask, outputs, levels)` sends the command as it is: a bit set in `mask` selects a
-pin, the same bit in `outputs` makes it an output, and in `levels` drives it high. The pins are
-described in [The
-Pro](https://github.com/Escapement-Project/mculink-verge/blob/HEAD/docs/pro.md#dio-pins) and [Probes
-and
-jumpers](https://github.com/Escapement-Project/mculink-verge/blob/HEAD/docs/probes.md#the-standalone-mcu-links-dio-pins).
+pin, the same bit in `outputs` makes it an output, and in `levels` drives it high. [The verge
+command](https://github.com/Escapement-Project/verge/blob/HEAD/docs/command.md#dio) says where they are and how the two probes differ.
 
 The supply and the pins keep their state when your tool exits, until something changes them or the
 probe restarts. A pin left an output keeps the SPI bridge from running.
@@ -452,8 +449,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 SPI runs on the DIO pins, so the probe refuses it while any DIO pin is an output. I2C shares its
-peripheral with SWO, so the probe refuses it while SWO is set up. [The
-Pro](https://github.com/Escapement-Project/mculink-verge/blob/HEAD/docs/pro.md#spi-and-i2c-bridges)
+peripheral with SWO, so the probe refuses it while SWO is set up. [Host
+interface](https://github.com/Escapement-Project/mculink-verge/blob/HEAD/docs/host-interface.md#pro-spi-0x91)
 has the pins and the clock ranges. [`examples/pro_bridges.rs`](../examples/pro_bridges.rs) checks
 both bridges and the DIO pins on a Pro of your own. Its SPI check needs J19 pin 3 wired to pin 5,
 and its I2C check a device you know is on the bus.

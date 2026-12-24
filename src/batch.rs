@@ -1352,7 +1352,7 @@ mod tests {
         );
     }
 
-    /// The names verge's docs/updating.md gives for the record's `result`.
+    /// The names verge's docs/command.md gives for the record's `result`.
     #[test]
     fn a_result_is_written_as_the_docs_name_it() {
         for (result, name) in [
