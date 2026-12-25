@@ -144,7 +144,24 @@ impl WakeUps {
             ),
         })
     }
+
+    /// `interval` without the part of a period at its end, or all of it where no two wake-ups follow
+    /// each other. An average over all of it counts a wake-up in that part for a whole period.
+    #[must_use]
+    pub fn whole_periods(&self, interval: &Range<i64>) -> Range<i64> {
+        let length = (interval.end - interval.start) as f64;
+        let Some(every) = self.over(interval).and_then(|averages| averages.every) else {
+            return interval.clone();
+        };
+        let periods = (length / every + NEARLY).floor();
+        let end = interval.start + (periods * every).round() as i64;
+        interval.start..end.min(interval.end)
+    }
 }
+
+/// How much of a period may be missing from a whole one: a recording stopped after a round number
+/// of them is some samples short.
+const NEARLY: f64 = 0.02;
 
 /// How far a board's current awake stands over its current asleep, at least, in standard
 /// deviations of the latter. Noise, or a ripple, that crosses both levels stays under it.
@@ -367,6 +384,40 @@ mod tests {
             .collect();
         assert_eq!(found(&ripple, &[]), None);
         assert_eq!(found(&[5e-3; 1000], &[]), None);
+    }
+
+    /// Wherever a recording stops, its average over whole periods is the board's own.
+    #[test]
+    fn whole_periods_leave_out_no_more_than_the_last_part() {
+        let amps = node(1000, |_| 5e-3);
+        let own = amps[..100].iter().sum::<f64>() / 100.0;
+        for end in 420..=560 {
+            let w = found(&amps[..end], &[]).unwrap();
+            let part = w.whole_periods(&(0..end as i64));
+            assert_eq!(part.start, 0);
+            let left = end as i64 - part.end;
+            assert!((0..98).contains(&left), "{left} left of {end}");
+            let part = &amps[..part.end as usize];
+            let mean = part.iter().sum::<f64>() / part.len() as f64;
+            assert!((mean / own - 1.0).abs() < 0.025, "{mean} for {own}, {end}");
+        }
+        // One period short of a sample is still one.
+        let w = found(&amps[..499], &[]).unwrap();
+        assert_eq!(w.whole_periods(&(0..499)), 0..499);
+        // One wake-up has no period.
+        let w = found(&amps[..130], &[]).unwrap();
+        assert_eq!(w.whole_periods(&(0..130)), 0..130);
+    }
+
+    /// A board that goes on drawing current after its last wake-up isn't sleeping, and the average
+    /// says so.
+    #[test]
+    fn a_board_stuck_awake_stays_in_the_average() {
+        let mut amps = node(1000, |_| 5e-3);
+        amps[650..].fill(5e-3);
+        let w = found(&amps, &[]).unwrap();
+        assert_eq!(w.whole_periods(&(0..1000)), 0..1000);
+        assert_eq!(w.whole_periods(&(0..960)), 0..900);
     }
 
     #[test]

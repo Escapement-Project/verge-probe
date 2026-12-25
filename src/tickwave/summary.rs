@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use escapement_tickwave_format::model::Ratio;
 use escapement_tickwave_view::spans::ChannelPlace;
-use escapement_tickwave_view::{Cache, Recording};
+use escapement_tickwave_view::{Cache, Recording, Statistics};
 
 use super::wakeups::WakeUps;
 use super::{Error, Result, being_written, end_reason_from, finished_header};
@@ -32,13 +32,17 @@ pub struct Energy {
     pub samples: u64,
     /// The time no sample covers.
     pub unmeasured: f64,
+    /// On average, as [`Energy::amps`] is.
     pub volts: f64,
     /// The part of the time read on the high range too near its floor to trust, from 0 to 1.
     pub under_range: f64,
     /// Under [`UNPOWERED_VOLTS`], nothing fed the target.
     pub peak_volts: f64,
+    /// The current on average. Where the board sleeps and wakes, it covers a whole number of its
+    /// periods ([`WakeUps::whole_periods`]): what a battery's life follows from.
     pub amps: f64,
     pub peak_amps: f64,
+    /// On average, as [`Energy::amps`] is.
     pub watts: f64,
     pub joules: f64,
     pub coulombs: f64,
@@ -83,6 +87,13 @@ impl Cycle {
             longest: seconds(w.longest.awake as f64),
             longest_coulombs: seconds(w.longest.charge),
         })
+    }
+
+    /// The current on average from one wake-up to the next. Nothing without a period.
+    #[must_use]
+    pub fn mean_amps(&self) -> Option<f64> {
+        let every = self.every?;
+        Some(self.asleep_amps + (self.coulombs - self.asleep_amps * self.awake) / every)
     }
 
     /// The current while awake.
@@ -165,19 +176,27 @@ fn energy(
 ) -> Result<Option<Energy>> {
     let whole = 0..recording.length();
     let statistics = recording.statistics(whole.clone(), cancel)?;
-    let of = |name: &str| {
+    let of = |statistics: &Statistics, name: &str| {
         let channel = recording.channel(name).ok_or(Error::NotVerge)?;
-        statistics.channels[channel].as_ref().ok_or(Error::NotVerge)
+        statistics.channels[channel].clone().ok_or(Error::NotVerge)
     };
-    let (current, voltage, power) = (of("I")?, of("V")?, of("P")?);
-    let (Some(amps), Some(volts), Some(watts)) = (current.mean(), voltage.mean(), power.mean())
-    else {
+    let (current, voltage, power) = (
+        of(&statistics, "I")?,
+        of(&statistics, "V")?,
+        of(&statistics, "P")?,
+    );
+    let found = WakeUps::find(|f| f(recording), i, cancel)?;
+    let periods = found
+        .as_ref()
+        .map_or(whole.clone(), |found| found.whole_periods(&whole));
+    let averaged = recording.statistics(periods, cancel)?;
+    let mean = |name: &str| of(&averaged, name).map(|statistics| statistics.mean());
+    let (Some(amps), Some(volts), Some(watts)) = (mean("I")?, mean("V")?, mean("P")?) else {
         return Ok(None);
     };
     let under_range = recording.channel("under_range").ok_or(Error::NotVerge)?;
     let timebase = recording.timebase();
-    let cycle = WakeUps::find(|f| f(recording), i, cancel)?
-        .and_then(|found| Cycle::over(&found, &whole, timebase));
+    let cycle = found.and_then(|found| Cycle::over(&found, &whole, timebase));
     Ok(Some(Energy {
         samples: current.samples,
         unmeasured: seconds(current.unmeasured(&whole, &whole).as_f64()).max(0.0),

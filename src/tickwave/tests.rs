@@ -2299,6 +2299,37 @@ fn a_summary_says_what_a_recording_holds() {
     assert_eq!(energy.under_range, 0.0);
 }
 
+/// Where a recording stops is not the board's doing, so its averages cover whole periods. Its totals
+/// are its own.
+#[test]
+fn a_summary_averages_over_whole_periods() {
+    use escapement_tickwave_view::{Cache, Recording};
+    // It wakes every 100 ms from 50 ms on.
+    let first = |samples: u32| {
+        let mut messages = a_second_of_a_node();
+        messages.retain(|message| match message {
+            Message::Pairs(pairs) => pairs.first_sequence <= samples,
+            Message::Edges(_) | Message::DioLost(_) | Message::End(_) => false,
+            _ => true,
+        });
+        let file = std::sync::Arc::new(encode(&messages));
+        let recording = Recording::open(file, Cache::new(1 << 20)).unwrap();
+        let summary = Summary::of(&recording, &AtomicBool::new(false)).unwrap();
+        summary.energy.unwrap()
+    };
+    let near = |got: f64, want: f64| {
+        assert!((got / want - 1.0).abs() < 1e-6, "{got} for {want}");
+    };
+    let (five, half_more) = (first(500), first(550));
+    assert_eq!((five.samples, half_more.samples), (500, 550));
+    near(half_more.amps, five.amps);
+    near(half_more.watts, five.watts);
+    near(half_more.volts, five.volts);
+    assert!(half_more.coulombs > 1.005 * five.coulombs);
+    // From one wake-up to the next it draws the same.
+    near(five.cycle.unwrap().mean_amps().unwrap(), five.amps);
+}
+
 /// Every way a stream ends is in the file, and one that broke off has no end.
 #[test]
 fn a_summary_says_how_the_stream_ended() {
