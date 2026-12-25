@@ -437,8 +437,6 @@ struct Met {
     ended: Option<Settled>,
     /// A unit that did not return gets one further attempt.
     retry: RetryState,
-    /// It ran ours when the batch saw it, so its serial is ours' and finds it again.
-    ran_ours: bool,
 }
 
 /// How a unit that ended as `old` stands after `new`. An update's result always stands; a unit
@@ -974,9 +972,9 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
 
     /// The unit met before that `unit`, arriving at `at`, is: the one that reported its serial, or,
     /// where a serial cannot tell, the one last on that port if it left after a failed update and
-    /// this one is in ISP mode or runs the image. A file carries no version to tell its image by,
-    /// so with a file a build of ours stands for it, but only where the image went on the unit that
-    /// left (it did not restart, or did not come back) and that unit never ran ours before.
+    /// this one is in ISP mode or runs the image. A file does not say which version it is, so a
+    /// build that may be it stands for it, but only where the image went on the unit that left: it
+    /// did not restart, or did not come back.
     fn known(&self, at: &str, unit: &Unit, verdict: &Verdict) -> Option<usize> {
         if let Some(index) = self.with_serial(unit) {
             return Some(index);
@@ -987,9 +985,10 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
         let nameless = unit.serial().is_none() || met.serials.is_empty();
         let image_went_on =
             met.ended == Some(Settled::NotRestarted) || met.retry != RetryState::NotNeeded;
-        let runs_image = *verdict == Verdict::Current
-            || (self.may_run_the_file(unit) && image_went_on && !met.ran_ours);
-        (left_failed && (nameless || runs_image)).then_some(index)
+        let runs_image =
+            *verdict == Verdict::Current || (self.may_run_the_file(unit) && image_went_on);
+        (left_failed && !self.another_chip(unit, index) && (nameless || runs_image))
+            .then_some(index)
     }
 
     fn with_serial(&self, unit: &Unit) -> Option<usize> {
@@ -1384,7 +1383,6 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                             serials: Vec::new(),
                             ended: None,
                             retry: RetryState::NotNeeded,
-                            ran_ours: false,
                         });
                         self.met.len() - 1
                     }
@@ -1399,7 +1397,6 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                 self.met_at.insert(at.clone(), index);
                 let met = &mut self.met[index];
                 met.port.clone_from(&at);
-                met.ran_ours |= ours(&unit).is_some();
                 match (tie, verdict) {
                     (Some((Tie::Fitted, _)), _) => {
                         met.retry = RetryState::NotNeeded;

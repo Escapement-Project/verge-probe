@@ -1490,6 +1490,8 @@ fn a_unit_that_did_not_restart_is_not_counted_as_updated() {
     );
     assert_eq!(batch.tally().updated, 0);
     assert_eq!(batch.tally().failed, 1);
+    let undone = batch.undone();
+    assert!(undone[0].contains("not restarted"), "{undone:?}");
     let paused = batch.paused().unwrap();
     assert!(paused.contains("did not restart"), "{paused}");
 
@@ -1946,6 +1948,44 @@ fn another_unit_on_the_port_is_not_the_one_that_did_not_come_back() {
     // Three units, each counted once: A and B failed, C updated.
     let tally = batch.tally();
     assert_eq!((tally.failed, tally.updated), (2, 1), "{tally}");
+}
+
+/// The same where the probe that left ran Verge and the next one is up to date already: its serial
+/// says it is another, with a release and with a file.
+#[test]
+fn an_up_to_date_unit_on_the_port_is_not_the_one_that_did_not_come_back() {
+    let file = Armed {
+        version: ImageVersion::Unknown,
+        source: Source::File("x.s19".into()),
+        ..release()
+    };
+    for armed in [release(), file] {
+        let bus = SimBus::default();
+        bus.set_boot_after_reset(Duration::from_secs(20));
+        let any = Filter {
+            ours: OursFilter::Any,
+            ..filter()
+        };
+        let (live, stop) = (Cancel::new(), Cancel::new());
+        let mut batch = Batch::arm(&bus, armed, any, Timing::default(), live, stop, None).unwrap();
+        let mut seen = Seen::default();
+        batch.step(&mut seen).unwrap();
+        let unit = bus.plug_in_later(Duration::from_secs(1), ours("v0.1.0"));
+        bus.set_serials(unit, "CJ11111111", "QK11111111111");
+        until_records(&mut batch, &bus, &mut seen, 1);
+        assert_eq!(seen.records[0].result, Settled::Failed);
+        bus.unplug(unit);
+        batch.step(&mut seen).unwrap();
+        bus.set_boot_after_reset(Duration::from_secs(1));
+        let next = bus.plug_in_later(Duration::from_secs(1), ours("v0.3.0"));
+        bus.set_port(next, "1-1");
+        bus.set_serials(next, "EV22222222", "QK22222222222");
+        until_records(&mut batch, &bus, &mut seen, 2);
+        let undone = batch.undone();
+        assert_eq!(undone.len(), 1, "{undone:?}");
+        assert!(undone[0].contains("CJ11111111"), "{undone:?}");
+        assert_eq!(batch.tally().failed, 1);
+    }
 }
 
 /// The tally counts units, each once, by how it ended; the record keeps a line per event. A unit
