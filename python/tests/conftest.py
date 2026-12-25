@@ -13,12 +13,15 @@ from pathlib import Path
 import pytest
 
 PACKAGE = Path(__file__).parents[1]
+# macOS has to be told that Python's own symbols come from the Python that loads the module. maturin
+# does the same for the wheel.
+LINK = ["-Clink-args=-undefined dynamic_lookup"] if sys.platform == "darwin" else []
 
 
 def build() -> Path:
     done = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "--features", "simulate"]
-        + ["--message-format", "json-render-diagnostics"],
+        ["cargo", "rustc", "--release", "--locked", "--features", "simulate"]
+        + ["--message-format", "json-render-diagnostics", "--", *LINK],
         cwd=PACKAGE,
         env={**os.environ, "PYO3_BUILD_EXTENSION_MODULE": "1"},
         stdout=subprocess.PIPE,
