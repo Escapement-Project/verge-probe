@@ -189,7 +189,7 @@ fn write(mut sink: Sink, markers: bool, receive: &mpsc::Receiver<Message>) -> Re
                 if markers {
                     sink.include_markers()?;
                 }
-                sink.begin_with_dio_gaps(header.whole_rate(), header.dio_mask, header.dio_levels)?;
+                sink.begin_stream(&header, header.start_ns())?;
                 next_sequence = Some(header.first_sequence);
                 pins = header.dio_mask;
                 converter = Some(Converter::new(&header));

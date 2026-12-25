@@ -1903,6 +1903,55 @@ fn an_export_of_a_stopped_stream_ends_its_pins_where_they_are_known() {
     assert_eq!(late.len(), 8);
 }
 
+/// A CSV of a stream attached to a running capture counts from where the recording starts, as a
+/// graph of it does, written as the stream comes or exported from the recording.
+#[test]
+fn a_csv_counts_from_the_recordings_start() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let mut messages = attached(10, Message::Edges(Edges::new_at(vec![(5_015 * P, 0)])));
+    messages.insert(
+        4,
+        Message::Markers(Markers::new(
+            0,
+            vec![Marker {
+                time_ns: ns(5_017 * P),
+                number: 7,
+                label: b"here".to_vec(),
+            }],
+        )),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.csv");
+    let mut writer =
+        crate::record::Writer::create(&live, crate::record::Format::Csv, Context::default())
+            .unwrap();
+    for message in messages.clone() {
+        writer.send(message).unwrap();
+    }
+    writer.finish().unwrap();
+    let recording =
+        Recording::open(std::sync::Arc::new(encode(&messages)), Cache::new(64 << 20)).unwrap();
+    let exported = dir.path().join("exported.csv");
+    let cancel = AtomicBool::new(false);
+    export(&recording, &exported, true, 0..i64::MAX / 4, &cancel).unwrap();
+    // The recording starts at 4,998 periods of 1 ms: the pairs come from 5,000 on.
+    for path in [live, exported] {
+        let table = csv_table(&path);
+        let column = |name: &str| table[0].iter().position(|c| c == name).unwrap();
+        let (sequence, number) = (column("sequence"), column("marker_number"));
+        let at = |c: usize, value: &str| {
+            let row = table.iter().find(|row| row[c] == value).unwrap();
+            row[column("time_ns")].parse::<u64>().unwrap()
+        };
+        let ms = [at(sequence, "5000"), at(sequence, "5029"), at(number, "7")];
+        assert_eq!(ms, [2_000_000, 31_000_000, 19_000_000], "{path:?}");
+        let edge = table.iter().position(|row| row[1] == "17000000").unwrap();
+        assert_eq!(table[edge][sequence], "", "the edge comes before its pair");
+        let times: Vec<u64> = table[1..].iter().map(|r| r[1].parse().unwrap()).collect();
+        assert!(times.is_sorted(), "{path:?}: {times:?}");
+    }
+}
+
 /// A recording laid out as the Recorder lays one out, its pairs `period` apart and `phase` past
 /// their ticks.
 fn laid_out(period: Ratio, phase: Option<Ratio>) -> Vec<u8> {

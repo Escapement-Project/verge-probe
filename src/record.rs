@@ -3,7 +3,7 @@
 
 mod markers;
 mod writer;
-use crate::stream::{CurrentRange, DioLost, Edge, Markers, Sample};
+use crate::stream::{CurrentRange, DioLost, Edge, Header, Markers, Sample};
 pub use markers::label as marker_label;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -222,6 +222,7 @@ impl Sink {
                 path: path.to_owned(),
                 dio: Dio::default(),
                 markers: None,
+                start_ns: 0,
             }))
         } else {
             Sink::Sigrok(Box::new(Sigrok::new(file)?))
@@ -294,17 +295,34 @@ impl Sink {
         }
     }
 
-    /// The stream began at `rate` pairs a second, reporting the edges of `pins`, at `levels`.
+    /// The stream began at `rate` pairs a second, reporting the edges of `pins`, at `levels`. Its
+    /// times count from 0.
     pub fn begin(&mut self, rate: u32, pins: u8, levels: u8) -> Result<()> {
-        self.begin_mode(rate, pins, levels, false)
+        self.begin_mode(rate, pins, levels, 0, false)
     }
 
-    /// Includes a DIO_GAP channel (dio_gap in CSV) for intervals of unknown levels.
-    pub fn begin_with_dio_gaps(&mut self, rate: u32, pins: u8, levels: u8) -> Result<()> {
-        self.begin_mode(rate, pins, levels, true)
+    /// The stream `header` opens began. A CSV's times count from `start_ns`, in the capture's
+    /// time: [`Header::start_ns`] for a recording of the stream as it comes. A sigrok session's
+    /// count from its first sample. Intervals of unknown levels are marked: a DIO_GAP channel,
+    /// dio_gap in CSV.
+    pub fn begin_stream(&mut self, header: &Header, start_ns: u64) -> Result<()> {
+        self.begin_mode(
+            header.whole_rate(),
+            header.dio_mask & 0x0f,
+            header.dio_levels,
+            start_ns,
+            true,
+        )
     }
 
-    fn begin_mode(&mut self, rate: u32, pins: u8, levels: u8, gaps: bool) -> Result<()> {
+    fn begin_mode(
+        &mut self,
+        rate: u32,
+        pins: u8,
+        levels: u8,
+        start_ns: u64,
+        gaps: bool,
+    ) -> Result<()> {
         let dio = Dio {
             pins,
             levels: levels & pins,
@@ -322,6 +340,7 @@ impl Sink {
                     "sequence,time_ns,millivolts,nanoamps,range{columns}"
                 ))?;
                 csv.dio = dio;
+                csv.start_ns = start_ns;
             }
             Sink::Sigrok(sigrok) => {
                 sigrok.rate = rate;
@@ -439,9 +458,14 @@ pub struct Csv {
     path: PathBuf,
     dio: Dio,
     markers: Option<markers::CsvMarkers>,
+    /// Where the recording starts, in the capture's time, which the times written count from.
+    start_ns: u64,
 }
 
 impl Csv {
+    fn time(&self, time_ns: u64) -> u64 {
+        time_ns.saturating_sub(self.start_ns)
+    }
     fn row(&mut self, row: std::fmt::Arguments<'_>) -> Result<()> {
         writeln!(self.file, "{row}")?;
         Ok(())
@@ -465,7 +489,7 @@ impl Csv {
             self.dio.levels = levels;
         }
         let fields = self.fields();
-        self.row(format_args!(",{},,,{fields}", edge.time_ns))?;
+        self.row(format_args!(",{},,,{fields}", self.time(edge.time_ns)))?;
         Ok(())
     }
 
@@ -485,7 +509,10 @@ impl Csv {
         };
         self.row(format_args!(
             "{},{},{},{},{range}{fields}",
-            sample.sequence, sample.time_ns, sample.millivolts, sample.nanoamps
+            sample.sequence,
+            self.time(sample.time_ns),
+            sample.millivolts,
+            sample.nanoamps
         ))?;
         Ok(())
     }
@@ -495,7 +522,9 @@ impl Csv {
             self.edge(edge)?;
         }
         if let Some(markers) = self.markers {
-            markers.finish(self.file, &self.path, &|| check_cancel(cancel))?;
+            markers.finish(self.file, &self.path, self.start_ns, &|| {
+                check_cancel(cancel)
+            })?;
         } else {
             self.file.flush()?;
         }

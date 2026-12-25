@@ -103,11 +103,13 @@ pub(super) struct CsvMarkers {
 }
 impl CsvMarkers {
     /// Writes the pairs with the markers merged in by time to a file beside `path`, then renames
-    /// it over `path`. Until the rename, `path` keeps the pairs as they were written.
+    /// it over `path`. Until the rename, `path` keeps the pairs as they were written. The pairs'
+    /// times count from `start_ns`, and the markers' are written so too.
     pub fn finish(
         self,
         mut analog: BufWriter<File>,
         path: &Path,
+        start_ns: u64,
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
         analog.flush()?;
@@ -133,13 +135,21 @@ impl CsvMarkers {
         output.write_record(&header)?;
         let mut markers = self.spool.reader()?;
         let mut rows = markers.records().peekable();
-        let marker_row = |row: csv::StringRecord| {
+        // A loss report that came with no marker has no time.
+        let time = |row: &csv::StringRecord| -> Result<Option<u64>> {
+            if row[0].is_empty() {
+                return Ok(None);
+            }
+            let ns: u64 = row[0].parse().map_err(|_| RecordError::MarkerTime)?;
+            Ok(Some(ns.saturating_sub(start_ns)))
+        };
+        let marker_row = |row: csv::StringRecord| -> Result<Vec<String>> {
             let mut fields = vec![String::new(); columns + 3];
-            fields[1] = row[0].to_owned();
+            fields[1] = time(&row)?.map_or_else(String::new, |ns| ns.to_string());
             for index in 0..3 {
                 fields[columns + index] = row[index + 1].to_owned();
             }
-            fields
+            Ok(fields)
         };
         for row in analog.records() {
             check()?;
@@ -150,22 +160,17 @@ impl CsvMarkers {
                 let next = next
                     .as_ref()
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
-                if next[0].is_empty()
-                    || next[0]
-                        .parse::<u64>()
-                        .map_err(|_| RecordError::MarkerTime)?
-                        > at
-                {
+                if time(next)?.is_none_or(|ns| ns > at) {
                     break;
                 }
-                output.write_record(marker_row(rows.next().unwrap()?))?;
+                output.write_record(marker_row(rows.next().unwrap()?)?)?;
             }
             row.extend(["", "", ""]);
             output.write_record(&row)?;
         }
         for row in rows {
             check()?;
-            output.write_record(marker_row(row?))?;
+            output.write_record(marker_row(row?)?)?;
         }
         output.flush()?;
         drop(output);
@@ -234,7 +239,7 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         assert_eq!(before.iter().filter(|&&byte| byte == b'\n').count(), 1001);
         let checks = std::cell::Cell::new(0);
-        let result = csv.markers.take().unwrap().finish(csv.file, &path, &|| {
+        let result = csv.markers.take().unwrap().finish(csv.file, &path, 0, &|| {
             checks.set(checks.get() + 1);
             if checks.get() == 100 {
                 Err(RecordError::Cancelled)

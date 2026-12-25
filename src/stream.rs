@@ -128,6 +128,20 @@ impl Header {
         self.rate().round() as u32
     }
 
+    /// Where a recording of this stream starts, in counts of `clock_hz` since the capture did. A
+    /// stream attached to a running capture starts at its request, after pair `first_sequence` − 1,
+    /// which sits at least that many periods minus one in: pauses and holds only add time.
+    #[must_use]
+    pub fn start(&self) -> u64 {
+        u64::from(self.first_sequence.saturating_sub(2)) * u64::from(self.period)
+    }
+
+    /// [`Header::start`] in ns, rounded down as the probe rounds its times.
+    #[must_use]
+    pub fn start_ns(&self) -> u64 {
+        (u128::from(self.start()) * 1_000_000_000 / u128::from(self.clock_hz.max(1))) as u64
+    }
+
     /// One period in ns, rounded up.
     #[must_use]
     pub fn period_ns(&self) -> u64 {

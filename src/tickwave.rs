@@ -702,14 +702,8 @@ impl Open {
         // A stream from the capture's first pair knows the pins from its start; one attached to a
         // running capture knows them only from when it started, so it places a gap first.
         let from_start = header.first_sequence <= 1;
-        // A stream attached to a running capture starts at its request, after pair
-        // first_sequence − 1, which sits at least that many periods minus one in: pauses and holds
-        // only add time. Starting the recording there keeps the hours before out of it.
-        let base = if from_start {
-            0
-        } else {
-            i64::from(header.first_sequence - 2) * i64::from(header.period)
-        };
+        // Starting where the stream does keeps the hours before it out of the recording.
+        let base = header.start() as i64;
         let mut channels = vec![
             analog("V", "V", period, int(1000)),
             analog("I", "A", period, int(1_000_000_000)),

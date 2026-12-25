@@ -404,19 +404,14 @@ pub fn export(
     // Only the sink holds the file open, so a CSV marker merge can rename over it.
     let (file, temp) = temp_beside(path)?.into_parts();
     let mut sink = Sink::from_file(file, &temp, csv)?;
-    let pins = if layout.pins.is_empty() {
-        0
-    } else {
-        layout.header.dio_mask
-    };
     if recording.has_markers() || layout.count("marker_losses") > 0 {
         sink.include_markers()?;
     }
-    sink.begin_with_dio_gaps(layout.header.whole_rate(), pins, layout.header.dio_levels)?;
+    sink.begin_stream(&layout.header, layout.ns(0))?;
     let extent = layout.extent()?.unwrap_or(0..0);
     let clipped = interval.start.max(extent.start)..interval.end.min(extent.end);
     export_markers(&layout, &mut sink, clipped.clone(), cancel)?;
-    if pins == 0 {
+    if layout.pins.is_empty() {
         export_pairs(&layout, &mut sink, interval, cancel)?;
     } else {
         export_with_pins(&layout, &mut sink, clipped, cancel)?;
