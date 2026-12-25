@@ -68,6 +68,17 @@ pub struct Filter {
 }
 
 impl Filter {
+    /// What to say before a batch of an image of ours replaces NXP's firmware: how to go back, for
+    /// which `back` names the way, and what changes with it. `None` if it takes no probe with NXP's.
+    #[must_use]
+    pub fn replaces_nxps(&self, back: &str) -> Option<String> {
+        (self.stock != StockFilter::None).then(|| {
+            format!(
+                "This replaces NXP's firmware on each probe that runs it, and the probe's serial number changes. To go back, {back}, one probe at a time. You need NXP's LinkServer installed for that."
+            )
+        })
+    }
+
     /// The filter in words, for the question that arms it.
     #[must_use]
     pub fn describe(&self) -> String {
