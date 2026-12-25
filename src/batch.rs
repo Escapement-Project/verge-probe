@@ -575,6 +575,11 @@ impl<W: std::io::Write> RecordWriter<W> {
         }
     }
 
+    /// Whether it writes a list, which leaves out a probe that isn't done.
+    pub fn is_list(&self) -> bool {
+        self.list.is_some()
+    }
+
     pub fn write(&mut self, record: &Record) -> std::io::Result<()> {
         match &mut self.list {
             None => {
