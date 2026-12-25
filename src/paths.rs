@@ -294,6 +294,7 @@ mod tests {
 
     fn unit(state: State) -> Unit {
         Unit {
+            serial_ports: Vec::new(),
             device: UsbDevice {
                 vid: 0x1fc9,
                 pid: 0x0143,

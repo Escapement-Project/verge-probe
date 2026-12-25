@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::board::{Board, ISP_JUMPERS};
-use crate::bus::{Bus, BusError, UsbDevice};
+use crate::bus::{Bus, BusError, SerialPort, UsbDevice};
 use crate::dap::{self, DapError, Identity, Ours};
 use crate::daplink_rs;
 use crate::ids::Role;
@@ -247,6 +247,8 @@ impl fmt::Display for Hardware {
 pub struct Unit {
     pub device: UsbDevice,
     pub state: State,
+    /// The serial ports it offers, as [`Bus::serial_ports`] gave them.
+    pub serial_ports: Vec<SerialPort>,
 }
 
 impl Unit {
@@ -258,6 +260,18 @@ impl Unit {
             _ => None,
         }
         .or(self.device.serial.as_deref())
+    }
+
+    /// Each serial port, with the connector its pins are on where a board has more than one and the
+    /// port says which it is.
+    pub fn named_serial_ports(&self) -> impl Iterator<Item = (&SerialPort, Option<&'static str>)> {
+        let board = match self.hardware() {
+            Hardware::Board(board) => Some(board),
+            _ => None,
+        };
+        self.serial_ports
+            .iter()
+            .map(move |port| (port, board.and_then(|board| port.connector(board))))
     }
 
     /// Whether the unit runs Verge as far as the tool can tell, so takes a restart request: it
@@ -538,7 +552,11 @@ fn query<B: Bus>(bus: &B, device: UsbDevice, role: Role) -> Unit {
             },
         },
     };
-    Unit { device, state }
+    Unit {
+        serial_ports: bus.serial_ports(&device),
+        device,
+        state,
+    }
 }
 
 /// Vendor command 0x82 over Verge Aux, which only Verge offers.

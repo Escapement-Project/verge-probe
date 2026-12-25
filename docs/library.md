@@ -49,8 +49,8 @@ A line reads like `EVF2551AD5: an MCU-Link Pro, Verge, build d4c4c41`. A probe r
 firmware reads `NXP's firmware V3.174` instead. `unit.verge()` gives the identity of a probe that
 answered as Verge, and `None` for any other.
 
-`Bus::serial_ports` gives the serial ports of one device, by the path a terminal opens, and
-`SerialPort::connector` says which connector of a Pro each is on. It opens none of them.
+`unit.named_serial_ports()` gives a probe's serial ports, by the path a terminal opens, and which
+connector of a Pro each is on. `detect` doesn't open them to find out.
 
 To act on one probe, `pro::find` picks it as verge does. Given a serial, it takes the probe with
 that serial. Without one, it takes the only attached probe running Verge on a board with the

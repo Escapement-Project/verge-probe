@@ -541,6 +541,7 @@ fn stock_probe(product: &str) -> escapement_verge_probe::Unit {
     use escapement_verge_probe::dap::Identity;
     use escapement_verge_probe::{Firmware, State};
     escapement_verge_probe::Unit {
+        serial_ports: Vec::new(),
         device: UsbDevice {
             vid: 0x1fc9,
             pid: 0x0143,
