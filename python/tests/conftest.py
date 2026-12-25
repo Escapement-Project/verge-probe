@@ -31,6 +31,8 @@ def build() -> Path:
         if message["reason"] == "compiler-artifact"
         and message["target"]["name"] == "escapement_verge_probe_python"
         for file in message["filenames"]
+        # Windows adds files for a linker and a debugger.
+        if Path(file).suffix in {".so", ".dylib", ".dll"}
     ]
     return Path(library)
 
