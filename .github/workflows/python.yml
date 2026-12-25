@@ -1,0 +1,67 @@
+# Builds the Python package's wheel, loads it, and runs the package's tests, on the oldest Python it
+# is for and the newest.
+
+name: python
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    strategy:
+      # Every platform reports: a failure on one does not cancel the others.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: hidapi's build needs libudev
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python
+
+      - name: Install the tools
+        run: python -m pip install maturin numpy pytest ruff ty
+
+      - name: rustfmt, clippy and ruff
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features simulate -- -D warnings
+          ruff format --check .
+          ruff check .
+
+      - name: Build the wheel
+        run: |
+          maturin build --release --locked --out dist
+          python -m zipfile -l dist/*.whl
+
+      - name: Install the wheel
+        run: python -m pip install dist/*.whl
+
+      # From another directory, so that nothing but the installed wheel can answer.
+      - name: The wheel loads, and finds that no probe is attached
+        working-directory: ${{ runner.temp }}
+        run: python -c 'import escapement_verge_probe as verge; assert verge.probes() == [], verge.probes()'
+
+      # They build a module of their own, with a simulated bench in place of USB.
+      - name: Tests
+        run: python -m pytest tests
