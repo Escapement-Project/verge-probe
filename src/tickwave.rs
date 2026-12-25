@@ -270,6 +270,17 @@ fn end_reason(reason: Option<EndReason>) -> String {
     }
 }
 
+/// What [`end_reason`] wrote, or nothing for a stream that broke off.
+fn end_reason_from(text: &str) -> Option<EndReason> {
+    Some(match text {
+        "asked" => EndReason::Asked,
+        "stopped" => EndReason::Stopped,
+        "restarted" => EndReason::Restarted,
+        "failed" => EndReason::Failed,
+        other => EndReason::Other(other.strip_prefix("other ")?.parse().ok()?),
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Dio {
     Edge { tick: i64, levels: u8 },

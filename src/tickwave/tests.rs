@@ -2295,6 +2295,54 @@ fn a_summary_says_what_a_recording_holds() {
     near(period.longest, 0.102);
     assert_eq!((still.pin, still.edges, still.period), (2, 0, None));
     near(still.high, 1.0);
+    assert_eq!(summary.end, Some(EndReason::Stopped));
+    assert_eq!(energy.under_range, 0.0);
+}
+
+/// Every way a stream ends is in the file, and one that broke off has no end.
+#[test]
+fn a_summary_says_how_the_stream_ended() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let of = |messages: &[Message]| {
+        let file = std::sync::Arc::new(encode(messages));
+        let recording = Recording::open(file, Cache::new(1 << 20)).unwrap();
+        Summary::of(&recording, &AtomicBool::new(false)).unwrap()
+    };
+    let mut messages = a_second_of_a_node();
+    for reason in [
+        EndReason::Asked,
+        EndReason::Stopped,
+        EndReason::Restarted,
+        EndReason::Failed,
+        EndReason::Other(9),
+    ] {
+        let Some(Message::End(end)) = messages.last_mut() else {
+            panic!("an end last");
+        };
+        end.reason = reason;
+        assert_eq!(of(&messages).end, Some(reason));
+    }
+    messages.pop();
+    assert_eq!(of(&messages).end, None);
+}
+
+#[test]
+fn a_summary_says_how_much_was_read_under_range() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let mut messages = a_second_of_a_node();
+    for message in &mut messages {
+        if let Message::Pairs(pairs) = message {
+            for (k, pair) in pairs.pairs.iter_mut().enumerate() {
+                pair.low = false;
+                pair.under_range = pairs.first_sequence + k as u32 > 750;
+            }
+        }
+    }
+    let file = std::sync::Arc::new(encode(&messages));
+    let recording = Recording::open(file, Cache::new(1 << 20)).unwrap();
+    let summary = Summary::of(&recording, &AtomicBool::new(false)).unwrap();
+    let under = summary.energy.unwrap().under_range;
+    assert!((under - 0.25).abs() < 1e-3, "{under}");
 }
 
 /// What was lost has no figures: its time is not measured, the wake-up in it is not counted, and

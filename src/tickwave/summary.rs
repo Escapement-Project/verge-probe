@@ -10,7 +10,8 @@ use escapement_tickwave_view::spans::ChannelPlace;
 use escapement_tickwave_view::{Cache, Recording};
 
 use super::wakeups::WakeUps;
-use super::{Error, Result, being_written, finished_header};
+use super::{Error, Result, being_written, end_reason_from, finished_header};
+use crate::stream::EndReason;
 
 /// A whole recording in figures. Times are in seconds.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -20,6 +21,8 @@ pub struct Summary {
     /// Nothing in a recording of pins alone.
     pub energy: Option<Energy>,
     pub pins: Vec<Pin>,
+    /// Why the stream ended. Nothing where it broke off, as when the probe is unplugged.
+    pub end: Option<EndReason>,
 }
 
 /// What a target drew over a recording.
@@ -30,6 +33,8 @@ pub struct Energy {
     /// The time no sample covers.
     pub unmeasured: f64,
     pub volts: f64,
+    /// The part of the time read on the high range too near its floor to trust, from 0 to 1.
+    pub under_range: f64,
     /// Under [`UNPOWERED_VOLTS`], nothing fed the target.
     pub peak_volts: f64,
     pub amps: f64,
@@ -132,6 +137,10 @@ impl Summary {
         let seconds = |ticks: f64| ticks * timebase.den() as f64 / timebase.num() as f64;
         let mut summary = Summary {
             seconds: seconds(recording.length() as f64),
+            end: recording
+                .sources()
+                .first()
+                .and_then(|source| end_reason_from(source.extra.get("end_reason")?)),
             ..Summary::default()
         };
         if let Some(i) = recording.channel("I") {
@@ -165,12 +174,15 @@ fn energy(
     else {
         return Ok(None);
     };
+    let under_range = recording.channel("under_range").ok_or(Error::NotVerge)?;
     let timebase = recording.timebase();
     let cycle = WakeUps::find(|f| f(recording), i, cancel)?
         .and_then(|found| Cycle::over(&found, &whole, timebase));
     Ok(Some(Energy {
         samples: current.samples,
         unmeasured: seconds(current.unmeasured(&whole, &whole).as_f64()).max(0.0),
+        // A digital channel, as a pin's is.
+        under_range: pin(recording, under_range, 0, seconds, cancel)?.high,
         volts,
         peak_volts: voltage.max.unwrap_or(0.0),
         amps,
