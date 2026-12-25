@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::board;
-use crate::detect::{Hardware, State, Unit};
+use crate::detect::{Firmware, Hardware, State, Unit};
 use crate::image::{Image, ImageError};
 use crate::progress::Progress;
 use crate::release::{Download, GitHub, Http, Release, ReleaseError, Repo};
@@ -110,6 +110,9 @@ pub enum LoadError {
 fn file_message(path: &str, error: &ImageError) -> String {
     match error {
         ImageError::Read { .. } => error.to_string(),
+        ImageError::OutsideFlash { start, limit, .. } if start >= limit => format!(
+            "{path} is a program for another chip: it starts at 0x{start:08x}, where a probe has no flash. Only the probe's own firmware goes here. To load a program onto your own chip, use a debugger, such as probe-rs, through the probe"
+        ),
         error => format!("{path}: {error}"),
     }
 }
@@ -236,6 +239,24 @@ pub fn board_unknown(unit: &Unit) -> Option<&'static str> {
     (running && unit.hardware() == Hardware::Unknown).then_some(
         "This probe's firmware does not say which board it is, so nothing can check that the image is built for it.",
     )
+}
+
+/// What to say before an image of ours replaces NXP's firmware on `unit`: how to go back, for which
+/// `back` names the way, and what changes with it. `None` for a unit that runs anything else.
+#[must_use]
+pub fn replaces_nxps(unit: &Unit, back: &str) -> Option<String> {
+    let nxps = matches!(
+        unit.state,
+        State::Probe {
+            firmware: Firmware::Stock { .. },
+            ..
+        }
+    );
+    nxps.then(|| {
+        format!(
+            "This replaces NXP's firmware on the probe. To go back, {back}. You need NXP's LinkServer installed for that. The probe's serial number changes too."
+        )
+    })
 }
 
 /// Loads the image `source` names. Refuses an image of ours for a unit it is not built for, and a
