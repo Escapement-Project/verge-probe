@@ -52,6 +52,7 @@ mod export;
 pub use export::export;
 mod recorder;
 pub use recorder::Recorder;
+pub mod wakeups;
 
 #[cfg(test)]
 mod tests;
