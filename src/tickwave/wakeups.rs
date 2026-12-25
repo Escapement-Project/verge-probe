@@ -135,7 +135,7 @@ impl WakeUps {
         Some(Averages {
             asleep,
             count: within.len(),
-            every: (cycles > 0).then(|| between as f64 / cycles as f64),
+            every: (cycles > 0).then_some(between as f64 / cycles as f64),
             awake: within.iter().map(|w| w.awake).sum::<i64>() as f64 / n,
             charge: within.iter().map(|w| w.charge).sum::<f64>() / n,
             longest: within.iter().fold(
