@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use escapement_verge_probe::batch::{
-    ArmError, Armed, Batch, Board, Entry, Filter, Observer, OursFilter, Record, Settled, Status,
-    StockFilter, Verdict, judge,
+    ArmError, Armed, Batch, Board, Entry, Filter, Observer, OursFilter, Record, RecordWriter,
+    Settled, Status, StockFilter, Verdict, judge,
 };
 use escapement_verge_probe::bus::{BusError, SerialPort, UsbDevice};
 use escapement_verge_probe::dap::{LinkError, Ours};
@@ -265,6 +265,503 @@ fn a_unit_back_with_its_jumper_fitted_is_not_taken_again() {
     bus.unplug(unit);
     batch.step(&mut seen).unwrap();
     assert_eq!(batch.paused(), None);
+}
+
+/// Unplugs a probe, fits its ISP jumper or takes it off, and plugs it in again.
+fn replug(batch: &mut Batch<'_, SimBus>, bus: &SimBus, seen: &mut Seen, unit: usize, jumper: bool) {
+    bus.unplug(unit);
+    batch.step(seen).unwrap();
+    bus.set_jumper(unit, jumper);
+    bus.plug_back_later(Duration::from_millis(500), unit);
+}
+
+/// Steps until the batch has written `count` lines, for up to a simulated minute.
+fn until_records(batch: &mut Batch<'_, SimBus>, bus: &SimBus, seen: &mut Seen, count: usize) {
+    let end = bus.now() + Duration::from_secs(60);
+    while seen.records.len() < count {
+        assert!(
+            bus.now() < end && !batch.finished(),
+            "no line {count}: {:#?}, paused: {:?}",
+            seen.records,
+            batch.paused()
+        );
+        batch.step(seen).unwrap();
+    }
+}
+
+fn results(seen: &Seen) -> Vec<(&str, Settled)> {
+    seen.records
+        .iter()
+        .map(|r| (r.port.as_str(), r.result))
+        .collect()
+}
+
+fn resets(bus: &SimBus) -> usize {
+    bus.log()
+        .iter()
+        .filter(|l| l.contains("ROM command 0x0b"))
+        .count()
+}
+
+/// The whole way of a probe that needs its jumper: told to fit it, flashed, told to take it off,
+/// and finished once it runs the image. Others are updated while it is unplugged, and it is one
+/// probe throughout.
+#[test]
+fn a_probe_told_to_fit_its_jumper_is_finished_once_it_is_back_without_it() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), Some(2));
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let old = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    let told = seen.records[0].clone();
+    assert_eq!(told.result, Settled::Skipped);
+    let reason = told.reason.unwrap();
+    assert!(
+        reason.contains("needs the ISP jumper (J3). Fit it and plug the probe in again"),
+        "{reason}"
+    );
+    assert_eq!(told.image, None);
+
+    replug(&mut batch, &bus, &mut seen, old, true);
+    until_records(&mut batch, &bus, &mut seen, 2);
+    let flashed = seen.records[1].clone();
+    assert_eq!(flashed.result, Settled::JumperFitted);
+    assert_eq!(flashed.serial_before, told.serial_before);
+    assert_eq!(flashed.firmware_before, "NXP's firmware V3.108");
+    assert_eq!(flashed.image.as_deref(), Some("release v0.3.0"));
+    let reason = flashed.reason.unwrap();
+    assert!(
+        reason.contains("Unplug it, take the jumper off and plug it in again"),
+        "{reason}"
+    );
+    let tally = batch.tally();
+    assert_eq!((tally.updated, tally.skipped, tally.waiting), (0, 0, 1));
+
+    // Another goes through while it is off the bus.
+    bus.unplug(old);
+    bus.plug_in_later(Duration::from_secs(1), stock("3.172"));
+    until_records(&mut batch, &bus, &mut seen, 3);
+    assert_eq!(seen.records[2].result, Settled::Updated);
+    assert_eq!(batch.undone().len(), 1, "{:?}", batch.undone());
+    assert!(batch.undone()[0].contains("its jumper still to come off"));
+
+    bus.set_jumper(old, false);
+    bus.plug_back_later(Duration::from_secs(1), old);
+    until_records(&mut batch, &bus, &mut seen, 4);
+    let done = &seen.records[3];
+    assert_eq!((done.port.as_str(), done.result), ("1-1", Settled::Updated));
+    assert_eq!(done.serial_before, told.serial_before);
+    assert!(done.serial_before.is_some());
+    assert_eq!(done.firmware_before, "NXP's firmware V3.108");
+    assert!(done.serial_after.as_deref().unwrap().starts_with("CJ"));
+    assert_eq!(done.firmware_after.as_deref(), Some("Verge, build v0.3.0"));
+    assert_eq!(done.image.as_deref(), Some("release v0.3.0"));
+    let tally = batch.tally();
+    assert_eq!(tally.updated, 2, "{tally}");
+    assert_eq!((tally.skipped, tally.current, tally.waiting), (0, 0, 0));
+    assert_eq!(batch.undone(), Vec::<String>::new());
+    // The count takes it only now that it runs the image.
+    assert!(batch.finished());
+    assert_eq!(resets(&bus), 2);
+}
+
+/// In ISP mode any LPC55S69 board looks the same, so one is taken only where a probe was told to
+/// fit its jumper and has been unplugged since.
+#[test]
+fn a_probe_in_isp_mode_nobody_asked_for_is_refused() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let stranger = bus.plug_in_bootloader_later(Duration::from_secs(1));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    let refused = |record: &Record| {
+        assert_eq!(record.result, Settled::Skipped);
+        let reason = record.reason.as_deref().unwrap();
+        assert!(reason.contains("`--take isp`"), "{reason}");
+    };
+    refused(&seen.records[0]);
+    bus.unplug(stranger);
+
+    // One is told now, and stays plugged in, so the next is still a stranger.
+    bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 2);
+    bus.plug_back_later(Duration::from_secs(1), stranger);
+    until_records(&mut batch, &bus, &mut seen, 3);
+    refused(&seen.records[2]);
+    assert_eq!(resets(&bus), 0);
+}
+
+/// Every port of a hub is as likely, so the port it was skipped on does not matter.
+#[test]
+fn a_probe_told_to_fit_its_jumper_is_taken_on_another_port() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let old = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    bus.unplug(old);
+    bus.set_port(old, "1-7");
+    bus.set_jumper(old, true);
+    bus.plug_back_later(Duration::from_secs(1), old);
+    until_records(&mut batch, &bus, &mut seen, 2);
+    replug(&mut batch, &bus, &mut seen, old, false);
+    until_records(&mut batch, &bus, &mut seen, 3);
+    assert_eq!(
+        results(&seen),
+        [
+            ("1-1", Settled::Skipped),
+            ("1-7", Settled::JumperFitted),
+            ("1-7", Settled::Updated)
+        ]
+    );
+    assert_eq!(seen.records[2].serial_before, seen.records[0].serial_before);
+    assert_eq!(batch.undone(), Vec::<String>::new());
+}
+
+/// With two told to fit their jumpers and both unplugged, nothing says which one comes back in ISP
+/// mode, whatever its port. It is flashed all the same, and no line claims a serial for it.
+#[test]
+fn of_two_probes_told_to_fit_their_jumpers_none_is_guessed() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let a = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    let b = bus.plug_in_later(Duration::from_secs(2), stock("3.108"));
+    bus.set_serials(a, "CJAAAAAAAA", "QKAAAAAAAAAAA");
+    bus.set_serials(b, "CJBBBBBBBB", "QKBBBBBBBBBBB");
+    until_records(&mut batch, &bus, &mut seen, 2);
+    bus.unplug(a);
+    // The second is plugged into the first one's port.
+    bus.unplug(b);
+    bus.set_port(b, "1-1");
+    bus.set_jumper(b, true);
+    bus.plug_back_later(Duration::from_secs(1), b);
+    until_records(&mut batch, &bus, &mut seen, 3);
+    replug(&mut batch, &bus, &mut seen, b, false);
+    until_records(&mut batch, &bus, &mut seen, 4);
+    let done = &seen.records[3];
+    assert_eq!(done.result, Settled::Updated);
+    assert_eq!(done.serial_before, None);
+    assert!(
+        done.firmware_before.contains("ISP mode"),
+        "{}",
+        done.firmware_before
+    );
+    assert_eq!(done.serial_after.as_deref(), Some("CJBBBBBBBB"));
+    // One is left, and either could be it.
+    let undone = batch.undone();
+    assert_eq!(undone.len(), 1, "{undone:?}");
+    assert!(
+        undone[0].starts_with("QKAAAAAAAAAAA or QKBBBBBBBBBBB at"),
+        "{undone:?}"
+    );
+
+    // Plugged in as it was, it says which.
+    bus.set_port(a, "1-2");
+    bus.plug_back_later(Duration::from_secs(1), a);
+    until_records(&mut batch, &bus, &mut seen, 5);
+    assert_eq!(batch.undone(), ["QKAAAAAAAAAAA at 1-2 (skipped)"]);
+    let tally = batch.tally();
+    assert_eq!((tally.updated, tally.skipped), (1, 1), "{tally}");
+}
+
+/// One refused in ISP mode earlier could be the one that arrives after a probe was told to fit its
+/// jumper, and one flashed could be back with its jumper on.
+#[test]
+fn any_other_probe_last_seen_in_isp_mode_is_a_doubt() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let stranger = bus.plug_in_bootloader_later(Duration::from_secs(1));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    bus.unplug(stranger);
+    let old = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 2);
+    replug(&mut batch, &bus, &mut seen, old, true);
+    until_records(&mut batch, &bus, &mut seen, 3);
+    assert_eq!(seen.records[2].result, Settled::JumperFitted);
+    assert_eq!(seen.records[2].serial_before, None);
+
+    // Flashed one after the other, and both unplugged before either is back.
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let a = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    replug(&mut batch, &bus, &mut seen, a, true);
+    until_records(&mut batch, &bus, &mut seen, 2);
+    assert!(seen.records[1].serial_before.is_some());
+    bus.unplug(a);
+    let b = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 3);
+    replug(&mut batch, &bus, &mut seen, b, true);
+    until_records(&mut batch, &bus, &mut seen, 4);
+    assert_eq!(seen.records[3].serial_before, None);
+    bus.unplug(b);
+    for (unit, line) in [(a, 5), (b, 6)] {
+        bus.set_jumper(unit, false);
+        bus.plug_back_later(Duration::from_secs(1), unit);
+        until_records(&mut batch, &bus, &mut seen, line);
+        assert_eq!(seen.records[line - 1].result, Settled::Updated);
+        assert_eq!(seen.records[line - 1].serial_before, None);
+    }
+    let tally = batch.tally();
+    assert_eq!((tally.updated, tally.waiting), (2, 0), "{tally}");
+}
+
+/// A probe that was told to fit its jumper and is back as it was is not the one that was flashed
+/// for it, so the flashed one's lines stop naming it.
+#[test]
+fn a_probe_back_as_it_was_is_not_the_one_flashed() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let told = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    bus.unplug(told);
+    let stranger = bus.plug_in_bootloader_later(Duration::from_secs(1));
+    until_records(&mut batch, &bus, &mut seen, 2);
+    assert_eq!(seen.records[1].result, Settled::JumperFitted);
+    bus.unplug(stranger);
+    bus.plug_back_later(Duration::from_secs(1), told);
+    until_records(&mut batch, &bus, &mut seen, 3);
+    replug(&mut batch, &bus, &mut seen, stranger, false);
+    until_records(&mut batch, &bus, &mut seen, 4);
+    assert_eq!(seen.records[3].result, Settled::Updated);
+    assert_eq!(seen.records[3].serial_before, None);
+    let tally = batch.tally();
+    assert_eq!((tally.updated, tally.skipped), (1, 1), "{tally}");
+}
+
+/// Plugged in again with the jumper still on, a flashed probe is not flashed again.
+#[test]
+fn a_flashed_probe_back_with_its_jumper_on_is_told_again() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let old = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    replug(&mut batch, &bus, &mut seen, old, true);
+    until_records(&mut batch, &bus, &mut seen, 2);
+    replug(&mut batch, &bus, &mut seen, old, true);
+    until_records(&mut batch, &bus, &mut seen, 3);
+    let again = &seen.records[2];
+    assert_eq!(again.result, Settled::JumperFitted);
+    assert!(
+        again
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("take the jumper off")
+    );
+    assert_eq!(again.image, None);
+    assert_eq!(resets(&bus), 1);
+    assert_eq!(batch.tally().waiting, 1);
+    replug(&mut batch, &bus, &mut seen, old, false);
+    until_records(&mut batch, &bus, &mut seen, 4);
+    assert_eq!(seen.records[3].serial_before, seen.records[0].serial_before);
+    assert_eq!(batch.undone(), Vec::<String>::new());
+}
+
+/// A probe that ran the image before the batch met it looks like one back from its jumper. The
+/// port tells them apart.
+#[test]
+fn a_probe_up_to_date_elsewhere_is_not_the_one_whose_jumper_comes_off() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let old = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    replug(&mut batch, &bus, &mut seen, old, true);
+    until_records(&mut batch, &bus, &mut seen, 2);
+    bus.unplug(old);
+    bus.plug_in_later(Duration::from_secs(1), ours("v0.3.0"));
+    until_records(&mut batch, &bus, &mut seen, 3);
+    assert_eq!(seen.records[2].result, Settled::Current);
+    assert_eq!(seen.records[2].image, None);
+    assert_eq!(batch.undone().len(), 1);
+    replug(&mut batch, &bus, &mut seen, old, false);
+    until_records(&mut batch, &bus, &mut seen, 4);
+    assert_eq!(seen.records[3].result, Settled::Updated);
+    let tally = batch.tally();
+    assert_eq!((tally.updated, tally.current), (1, 1), "{tally}");
+}
+
+/// A file carries no version, so a probe back from its jumper cannot be found up to date. It is
+/// finished all the same, not flashed a second time.
+#[test]
+fn with_a_file_a_probe_back_from_its_jumper_is_not_flashed_again() {
+    let bus = SimBus::default();
+    let armed = Armed {
+        name: "/images/verge.elf".into(),
+        version: ImageVersion::Unknown,
+        source: Source::File("/images/verge.elf".into()),
+        ..release()
+    };
+    let mut batch = Batch::arm(
+        &bus,
+        armed,
+        Filter {
+            ours: OursFilter::Any,
+            ..filter()
+        },
+        Timing::default(),
+        Cancel::new(),
+        Cancel::new(),
+        None,
+    )
+    .unwrap();
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let old = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    replug(&mut batch, &bus, &mut seen, old, true);
+    until_records(&mut batch, &bus, &mut seen, 2);
+    replug(&mut batch, &bus, &mut seen, old, false);
+    until_records(&mut batch, &bus, &mut seen, 3);
+    assert_eq!(seen.records[2].result, Settled::Updated);
+    assert_eq!(seen.records[2].image.as_deref(), Some("/images/verge.elf"));
+    let end = bus.now() + Duration::from_secs(30);
+    drive(&mut batch, &bus, &mut seen, end);
+    assert_eq!(resets(&bus), 1);
+}
+
+/// With `--take isp` a stranger in ISP mode is expected, so a line claims no serial for one, and a
+/// probe told to fit its jumper is known by its port alone. It still counts once.
+#[test]
+fn where_any_probe_in_isp_mode_is_taken_no_serial_is_claimed() {
+    let bus = SimBus::default();
+    let mut batch = arm(
+        &bus,
+        Filter {
+            bootloaders: true,
+            ..filter()
+        },
+        None,
+    );
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let old = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+    until_records(&mut batch, &bus, &mut seen, 1);
+    bus.unplug(old);
+    let stranger = bus.plug_in_bootloader_later(Duration::from_secs(1));
+    until_records(&mut batch, &bus, &mut seen, 2);
+    assert_eq!(batch.tally().skipped, 1, "the stranger stood for the probe");
+    replug(&mut batch, &bus, &mut seen, stranger, false);
+    until_records(&mut batch, &bus, &mut seen, 3);
+    replug(&mut batch, &bus, &mut seen, old, true);
+    until_records(&mut batch, &bus, &mut seen, 4);
+    replug(&mut batch, &bus, &mut seen, old, false);
+    until_records(&mut batch, &bus, &mut seen, 5);
+    assert_eq!(seen.records[4].result, Settled::Updated);
+    assert_eq!(seen.records[4].serial_before, None);
+    let tally = batch.tally();
+    assert_eq!((tally.updated, tally.skipped), (2, 0), "{tally}");
+}
+
+/// A failure can tell a person to use the jumper as well. It may have left the bus by itself, so
+/// one in ISP mode on another port is a stranger.
+#[test]
+fn a_probe_that_failed_and_was_told_to_fit_its_jumper_is_taken() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    let unit = fail_once(&mut batch, &bus, &mut seen);
+    let told = seen.records.last().unwrap();
+    assert!(
+        told.reason
+            .as_deref()
+            .unwrap()
+            .contains("fit the ISP jumper")
+    );
+    // Its flash ran to the end before it stayed away.
+    assert_eq!(told.image.as_deref(), Some("release v0.3.0"));
+    bus.unplug(unit);
+    bus.set_boot_after_reset(Duration::from_secs(1));
+    let stranger = bus.plug_in_bootloader_later(Duration::from_secs(1));
+    until_records(&mut batch, &bus, &mut seen, 2);
+    assert_eq!(seen.records[1].result, Settled::Skipped);
+    bus.unplug(stranger);
+    let lines = seen.records.len();
+    replug(&mut batch, &bus, &mut seen, unit, true);
+    until_records(&mut batch, &bus, &mut seen, lines + 1);
+    assert_eq!(seen.records[lines].result, Settled::JumperFitted);
+}
+
+/// The image's name is on a line only where the image was written, in part or whole.
+#[test]
+fn a_line_names_the_image_where_it_was_written() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    let unit = bus.plug_in_later(Duration::from_secs(1), stock("3.172"));
+    bus.set_fail_writes(unit, true);
+    until_records(&mut batch, &bus, &mut seen, 1);
+    assert_eq!(seen.records[0].result, Settled::Failed);
+    assert_eq!(seen.records[0].image.as_deref(), Some("release v0.3.0"));
+    let line = serde_json::to_value(&seen.records[0]).unwrap();
+    assert_eq!(line["image"], "release v0.3.0");
+}
+
+/// A list has a header and a line for each finished probe, with its serial in one column whether
+/// it was updated or up to date already.
+#[test]
+fn a_csv_record_lists_each_finished_probe_once() {
+    let dir = std::env::temp_dir().join(format!("verge-list-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("done.CSV");
+    let record = |result, before: &str, after: Option<&str>| Record {
+        time: "2026-10-24T00:00:00Z".into(),
+        port: "1-1".into(),
+        serial_before: Some(before.into()),
+        firmware_before: "NXP's firmware, version not reported".into(),
+        serial_after: after.map(str::to_owned),
+        firmware_after: after.map(|_| "Verge, build v0.3.0".into()),
+        image: after.map(|_| "release v0.3.0".into()),
+        result,
+        reason: None,
+        seconds: after.map(|_| 4.699_500_000_000_000_5),
+    };
+    let mut writer = RecordWriter::open(&path).unwrap();
+    for record in [
+        record(Settled::Skipped, "QK1", None),
+        record(Settled::JumperFitted, "QK1", None),
+        record(Settled::Updated, "QK1", Some("EV1")),
+        record(Settled::Failed, "QK2", None),
+        record(Settled::Current, "EV1", None),
+        record(Settled::Current, "EV3", None),
+    ] {
+        writer.write(&record).unwrap();
+    }
+    drop(writer);
+    // A second batch adds to the list, with no second header.
+    RecordWriter::open(&path)
+        .unwrap()
+        .write(&record(Settled::Updated, "QK4", Some("EV4")))
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "time,port,serial_before,firmware_before,serial_after,firmware_after,image,result,reason,seconds",
+            "2026-10-24T00:00:00Z,1-1,QK1,\"NXP's firmware, version not reported\",EV1,\"Verge, build v0.3.0\",release v0.3.0,updated,,4.7",
+            "2026-10-24T00:00:00Z,1-1,EV3,\"NXP's firmware, version not reported\",EV3,\"NXP's firmware, version not reported\",,current,,",
+            "2026-10-24T00:00:00Z,1-1,QK4,\"NXP's firmware, version not reported\",EV4,\"Verge, build v0.3.0\",release v0.3.0,updated,,4.7",
+        ],
+        "{text}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

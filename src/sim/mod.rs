@@ -240,6 +240,8 @@ pub(crate) enum Event {
     Boot,
     PlugIn,
     Unplug,
+    /// The ISP jumper goes on or comes off, for the next start.
+    Jumper(bool),
 }
 
 #[derive(Deserialize)]
@@ -370,10 +372,11 @@ impl World {
     }
 
     fn apply(&mut self, unit: usize, event: Event) {
-        if !self.units[unit].plugged && !matches!(event, Event::PlugIn) {
+        if !self.units[unit].plugged && !matches!(event, Event::PlugIn | Event::Jumper(_)) {
             return;
         }
         match event {
+            Event::Jumper(fitted) => self.units[unit].jumper = fitted,
             Event::PlugIn => {
                 let u = &mut self.units[unit];
                 u.plugged = true;
@@ -718,6 +721,10 @@ pub const SCENARIOS: &[(&str, &str)] = &[
         "arrivals",
         "an empty bench where five units are plugged in over ten seconds, for a batch",
     ),
+    (
+        "arrivals-jumper",
+        "an empty bench where a unit running stock V3.108 is plugged in, then again with its ISP jumper fitted, then again without it, and one running a current Verge image after that",
+    ),
     ("pro", "one MCU-Link Pro running stock V3.172"),
     ("ours-pro", "one MCU-Link Pro running a current Verge image"),
     ("ours-pro-powered", "the same with its target supply on"),
@@ -956,6 +963,11 @@ impl SimBus {
     /// Puts an unplugged unit back in its port `after` from now. It boots what its flash holds.
     pub fn plug_back_later(&self, after: Duration, unit: usize) {
         self.world().schedule(after, unit, Event::PlugIn);
+    }
+
+    /// Moves an unplugged unit to `port`, for when it is next plugged in.
+    pub fn set_port(&self, unit: usize, port: &str) {
+        self.world().units[unit].location = port.to_owned();
     }
 
     /// Puts `firmware` in a unit's flash, as a flash the tool did not make would. It boots that
@@ -1216,6 +1228,22 @@ impl SimBus {
                 bus.plug_in_later(Duration::from_secs(3), ours("v0.3.0"));
                 bus.plug_in_later(Duration::from_secs(5), stock("3.108"));
                 bus.plug_in_later(Duration::from_secs(8), ours("14d05d4"));
+            }
+            "arrivals-jumper" => {
+                let old = SimFirmware::Stock {
+                    version: StockVersion::parse("3.108").expect("a version like 3.172"),
+                };
+                let unit = bus.plug_in_later(Duration::from_secs(1), old);
+                for (at, jumper) in [(10, true), (60, false)] {
+                    bus.unplug_later(Duration::from_secs(at), unit);
+                    bus.world()
+                        .schedule(Duration::from_secs(at + 1), unit, Event::Jumper(jumper));
+                    bus.plug_back_later(Duration::from_secs(at + 2), unit);
+                }
+                let current = SimFirmware::Ours {
+                    build: "v0.3.0".to_owned(),
+                };
+                bus.plug_in_later(Duration::from_secs(70), current);
             }
             "pro" => {
                 let unit = bus.add_stock("3.172");

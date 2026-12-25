@@ -187,7 +187,11 @@ capture ends.
 `batch::Batch` updates every probe of a kind as it is plugged in, one at a time, until you stop it.
 A `Filter` says which probes it takes. An `Armed` holds the image it puts on them. Your `Observer`
 hears each probe start and settle. The batch writes nothing itself: `RecordWriter` writes each
-settled probe's `Record` as a line of JSON, as `verge batch` does.
+`Record` as a line of JSON, or a CSV list of the finished probes, as `verge batch` does.
+
+A probe that needs its ISP jumper settles as skipped, then as `JumperFitted` once it is back with the
+jumper and flashed, and as `Updated` when it is back without it. `Batch::tally` counts it once, and
+`Batch::undone` names the probes that still need a person.
 
 ```rust,no_run
 use std::num::NonZeroUsize;

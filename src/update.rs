@@ -99,6 +99,20 @@ pub enum UpdateError {
     Stopped,
 }
 
+impl UpdateError {
+    /// Whether it tells a person to fit the ISP jumper.
+    #[must_use]
+    pub(crate) fn asks_for_jumper(&self) -> bool {
+        matches!(
+            self,
+            UpdateError::OursEntry(_)
+                | UpdateError::Entry(EntryError::StockTooOld(_) | EntryError::StockRefused(_))
+                | UpdateError::NoBootloader(_)
+                | UpdateError::NoReturn(_)
+        )
+    }
+}
+
 /// How a flashed unit came back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {

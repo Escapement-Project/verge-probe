@@ -6,6 +6,10 @@
 //! mini. Units are tracked by port, as a single update finds its unit again, and each is taken at
 //! most once until it leaves the bus. A unit that reports no port cannot be followed, so it
 //! pauses the batch too.
+//!
+//! A unit that needs its ISP jumper is unplugged twice: to fit it, and to take it off once it is
+//! flashed. The batch follows it through both, so that it is counted once and gets a last line when
+//! it runs the image.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,7 +28,7 @@ use crate::detect::{self, Firmware, Hardware, Jumpered, State, Unit};
 use crate::ids::Role;
 use crate::image::{Image, ImageError};
 use crate::paths::{self, Path};
-use crate::progress::{Cancel, Progress};
+use crate::progress::{Cancel, Progress, Step};
 use crate::release::Repo;
 use crate::source::{self, ImageVersion, Loaded, Payload, Source};
 use crate::update::{self, Outcome, Timing, UpdateError};
@@ -192,12 +196,19 @@ pub fn check(filter: &Filter, image: &Image, version: &ImageVersion) -> Result<(
     }
 }
 
+/// Why a batch leaves a probe in ISP mode alone, where [`Filter::bootloaders`] is off and it told
+/// nobody to fit a jumper.
+pub const NOT_ASKED_INTO_ISP: &str =
+    "in ISP mode, where every board looks the same, and the batch takes one only with `--take isp`";
+
 /// What the batch makes of a unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Take,
     /// It runs the image already.
     Current,
+    /// It is one the batch takes, once its ISP jumper is fitted, as this says.
+    Jumper(String),
     Skip(String),
 }
 
@@ -260,7 +271,7 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
     let taken = match &unit.state {
         State::Bootloader if filter.bootloaders => return Verdict::Take,
         State::Bootloader => {
-            return Verdict::Skip("in ISP mode, which this batch does not take".into());
+            return Verdict::Skip(NOT_ASKED_INTO_ISP.into());
         }
         State::MiniBootloader
         | State::JLink
@@ -333,8 +344,8 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
     let offer = paths::offer(unit, std::slice::from_ref(unit));
     match offer.best() {
         Some(Path::OursJumperFree | Path::StockJumperFree) => Verdict::Take,
-        Some(Path::Jumper) => Verdict::Skip(format!(
-            "needs the {}. {}",
+        Some(Path::Jumper) => Verdict::Jumper(format!(
+            "needs the {}. Fit it and plug the probe in again, and the batch flashes it. {}",
             unit.hardware().isp_jumper(),
             offer.notes.join(" ")
         )),
@@ -349,7 +360,8 @@ pub enum Status {
     LeftAlone,
     Waiting,
     Updated,
-    /// Flashed, and back in ISP mode because its jumper is fitted.
+    /// Flashed, and back in ISP mode because its jumper is fitted. It is updated once it comes
+    /// back without it.
     JumperFitted,
     /// Flashed, and still in ISP mode because its bootloader did not restart, as
     /// [`Outcome::NotRestarted`] says.
@@ -367,6 +379,8 @@ pub struct Entry {
     pub port: String,
     pub device: UsbDevice,
     pub status: Status,
+    /// For a probe in ISP mode, what it said before its jumper was fitted, where the batch is sure
+    /// which probe it is.
     pub serial_before: Option<String>,
     pub firmware_before: String,
     /// Its board, as it said when it arrived.
@@ -382,9 +396,41 @@ enum RetryState {
     Attempted,
 }
 
+/// Where a probe stands with its ISP jumper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Jumper {
+    None,
+    /// The batch said to fit it.
+    Asked,
+    /// Last seen in ISP mode, and not flashed.
+    InIsp,
+    /// Flashed with it fitted. The probe is updated once it comes back running the image.
+    ToComeOff,
+}
+
+/// What an arrival is to a probe the batch has met, by where that one stands with its jumper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tie {
+    /// It was told to fit the jumper, and here it is in ISP mode.
+    Fitted,
+    /// It was flashed with the jumper fitted, and is back in ISP mode.
+    StillFitted,
+    /// It was flashed with the jumper fitted, and is back running the image.
+    Off,
+}
+
+/// The serial and the firmware a probe reported.
+type Said = (Option<String>, String);
+
 /// A unit the batch has met, however often it left the bus and came back.
 #[derive(Clone, Debug)]
 struct Met {
+    /// The port it was last seen on.
+    port: String,
+    jumper: Jumper,
+    /// What it reported before the batch flashed it. In ISP mode a probe says nothing, so where
+    /// several could be the one that arrived, each of them holds what all of them reported.
+    before: Vec<Said>,
     /// Every serial it reported. A unit's serial changes with its firmware.
     serials: Vec<String>,
     /// How it ended, as far as it has: see [`ended`].
@@ -408,7 +454,7 @@ fn ended(old: Option<Settled>, new: Settled) -> Settled {
             | Settled::NotRestarted
             | Settled::Failed),
         ) => new,
-        (Some(old @ (Settled::Updated | Settled::JumperFitted)), Settled::Current) => old,
+        (Some(Settled::Updated), Settled::Current) => Settled::Updated,
         (Some(_), Settled::Current) => Settled::Current,
         (Some(old), Settled::Skipped | Settled::Waiting) => old,
     }
@@ -419,7 +465,8 @@ fn ended(old: Option<Settled>, new: Settled) -> Settled {
 #[serde(rename_all = "kebab-case")]
 pub enum Settled {
     Updated,
-    /// Flashed, and back in ISP mode because its jumper is fitted.
+    /// Flashed, and back in ISP mode because its jumper is fitted. Another line says when it is
+    /// updated.
     JumperFitted,
     /// Flashed and verified, and still in ISP mode because its bootloader did not restart. It
     /// starts the image once it is unplugged and plugged back in.
@@ -433,6 +480,12 @@ pub enum Settled {
 }
 
 impl Settled {
+    /// Whether the probe runs the image, and the batch has no more to do on it.
+    #[must_use]
+    pub fn is_done(self) -> bool {
+        matches!(self, Settled::Updated | Settled::Current)
+    }
+
     /// The name the record file gives it.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -464,37 +517,101 @@ pub struct Record {
     pub firmware_before: String,
     pub serial_after: Option<String>,
     pub firmware_after: Option<String>,
+    /// The image's name, where it was written, whole or in part.
+    pub image: Option<String>,
     pub result: Settled,
     pub reason: Option<String>,
     pub seconds: Option<f64>,
 }
 
-/// Opens a batch's record file to add lines to it, creating it if needed. Lines already there
-/// stay.
-pub fn open_record(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+/// Writes a batch's record, one line at a time, each flushed before the next unit starts.
+pub struct RecordWriter<W: std::io::Write> {
+    writer: W,
+    list: Option<List>,
 }
 
-/// Appends complete JSON lines and flushes each result before the next unit starts.
-pub struct RecordWriter<W: std::io::Write>(W);
+/// A CSV list of the finished probes: a header, then a line for each.
+#[derive(Default)]
+struct List {
+    /// The file has its header already.
+    begun: bool,
+    /// The serials listed so far. A finished probe plugged in again is not listed twice.
+    listed: HashSet<String>,
+}
+
+impl RecordWriter<std::io::BufWriter<std::fs::File>> {
+    /// Opens the record file at `path` to add lines to it, creating it if needed. Lines already
+    /// there stay. A name ending in `.csv` gets a list, as [`RecordWriter::list`] writes, and any
+    /// other JSON lines.
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        let begun = file.metadata()?.len() > 0;
+        let writer = std::io::BufWriter::new(file);
+        let csv = path
+            .extension()
+            .is_some_and(|ending| ending.eq_ignore_ascii_case("csv"));
+        let list = csv.then(|| List {
+            begun,
+            ..List::default()
+        });
+        Ok(Self { writer, list })
+    }
+}
 
 impl<W: std::io::Write> RecordWriter<W> {
+    /// Writes every record as a line of JSON.
     pub fn new(writer: W) -> Self {
-        Self(writer)
+        Self { writer, list: None }
+    }
+
+    /// Writes CSV: a header, then one line for each probe that is updated or was up to date.
+    pub fn list(writer: W) -> Self {
+        Self {
+            writer,
+            list: Some(List::default()),
+        }
     }
 
     pub fn write(&mut self, record: &Record) -> std::io::Result<()> {
-        serde_json::to_writer(&mut self.0, record)?;
-        self.0.write_all(b"\n")?;
-        self.0.flush()
+        match &mut self.list {
+            None => {
+                serde_json::to_writer(&mut self.writer, record)?;
+                self.writer.write_all(b"\n")?;
+            }
+            Some(list) => {
+                if !record.result.is_done() {
+                    return Ok(());
+                }
+                let mut record = record.clone();
+                // Every line has its probe's serial in the same column.
+                if record.result == Settled::Current {
+                    record.serial_after = record.serial_before.clone();
+                    record.firmware_after = Some(record.firmware_before.clone());
+                }
+                record.seconds = record.seconds.map(|s| (s * 1000.0).round() / 1000.0);
+                if let Some(serial) = &record.serial_after
+                    && !list.listed.insert(serial.clone())
+                {
+                    return Ok(());
+                }
+                let mut line = csv::WriterBuilder::new()
+                    .has_headers(!list.begun)
+                    .from_writer(&mut self.writer);
+                line.serialize(&record)?;
+                line.flush()?;
+                list.begun = true;
+            }
+        }
+        self.writer.flush()
     }
 }
 
-/// How many units the batch has met ended each way, each counted once, and how many wait their
-/// turn. A unit that did not restart counts as failed: it needs a person.
+/// How many units the batch has met ended each way, each counted once, and how many wait: for
+/// their turn, or to come back without the jumper they were flashed with. A unit that did not
+/// restart counts as failed: it needs a person.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Tally {
     pub updated: usize,
@@ -540,6 +657,16 @@ fn port(device: &UsbDevice) -> String {
         .location
         .clone()
         .unwrap_or_else(|| format!("device {}", device.instance))
+}
+
+fn runs_ours(unit: &Unit) -> bool {
+    matches!(
+        unit.state,
+        State::Probe {
+            firmware: Firmware::Ours(_),
+            ..
+        }
+    )
 }
 
 /// The units [`Batch::blink`] lights.
@@ -653,6 +780,28 @@ impl<B: Bus> Bus for Watch<'_, B> {
 
     fn keeps_instances(&self) -> bool {
         self.bus.keeps_instances()
+    }
+}
+
+/// Passes an update's progress on, noting whether it came to write the image.
+struct Writes<'o> {
+    observer: &'o mut dyn Observer,
+    begun: bool,
+}
+
+impl Progress for Writes<'_> {
+    fn plan(&mut self, steps: &[Step]) {
+        self.observer.plan(steps);
+    }
+    fn start(&mut self, step: Step, total: u64) {
+        self.begun |= step == Step::Erase;
+        self.observer.start(step, total);
+    }
+    fn advance(&mut self, done: u64) {
+        self.observer.advance(done);
+    }
+    fn note(&mut self, text: &str) {
+        self.observer.note(text);
     }
 }
 
@@ -781,14 +930,43 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
             }
             match met.ended {
                 None => {}
-                Some(Settled::Updated | Settled::JumperFitted) => tally.updated += 1,
+                Some(Settled::Updated) => tally.updated += 1,
                 Some(Settled::Current) => tally.current += 1,
                 Some(Settled::Skipped) => tally.skipped += 1,
                 Some(Settled::Failed | Settled::NotRestarted) => tally.failed += 1,
-                Some(Settled::Waiting) => tally.waiting += 1,
+                Some(Settled::Waiting | Settled::JumperFitted) => tally.waiting += 1,
             }
         }
         tally
+    }
+
+    /// The probes that still need a person, each by its serial and port and how it stands: those
+    /// skipped or failed, and those flashed whose jumper has not come off.
+    #[must_use]
+    pub fn undone(&self) -> Vec<String> {
+        self.met
+            .iter()
+            .filter_map(|met| {
+                let stands = match met.ended? {
+                    Settled::Updated | Settled::Current | Settled::Waiting => return None,
+                    Settled::Skipped => "skipped",
+                    Settled::Failed => "failed",
+                    Settled::NotRestarted => "flashed, and not restarted",
+                    Settled::JumperFitted => "flashed, and its jumper still to come off",
+                };
+                let serials: Vec<&str> = met
+                    .before
+                    .iter()
+                    .filter_map(|(s, _)| s.as_deref())
+                    .collect();
+                let name = if serials.is_empty() {
+                    "a probe".to_owned()
+                } else {
+                    serials.join(" or ")
+                };
+                Some(format!("{name} at {} ({stands})", met.port))
+            })
+            .collect()
     }
 
     /// The unit met before that `unit`, arriving at `at`, is: the one that reported its serial, or,
@@ -797,33 +975,134 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
     /// so with a file a build of ours stands for it, but only where the image went on the unit that
     /// left (it did not restart, or did not come back) and that unit never ran ours before.
     fn known(&self, at: &str, unit: &Unit, verdict: &Verdict) -> Option<usize> {
-        if let Some(serial) = unit.serial()
-            && let Some(index) = self
-                .met
-                .iter()
-                .position(|met| met.serials.iter().any(|s| s == serial))
-        {
+        if let Some(index) = self.with_serial(unit) {
             return Some(index);
         }
         let index = *self.met_at.get(at)?;
         let met = &self.met[index];
         let left_failed = matches!(met.ended, Some(Settled::Failed | Settled::NotRestarted));
         let nameless = unit.serial().is_none() || met.serials.is_empty();
-        let runs_ours = matches!(
-            unit.state,
-            State::Probe {
-                firmware: Firmware::Ours(_),
-                ..
-            }
-        );
         let image_went_on =
             met.ended == Some(Settled::NotRestarted) || met.retry != RetryState::NotNeeded;
         let runs_image = *verdict == Verdict::Current
-            || (self.armed.version == ImageVersion::Unknown
-                && runs_ours
-                && image_went_on
-                && !met.ran_ours);
+            || (self.may_run_the_file(unit) && image_went_on && !met.ran_ours);
         (left_failed && (nameless || runs_image)).then_some(index)
+    }
+
+    fn with_serial(&self, unit: &Unit) -> Option<usize> {
+        let serial = unit.serial()?;
+        self.met
+            .iter()
+            .position(|met| met.serials.iter().any(|s| s == serial))
+    }
+
+    /// A file carries no version to tell its image by, so with a file any build of ours may be it.
+    fn may_run_the_file(&self, unit: &Unit) -> bool {
+        self.armed.version == ImageVersion::Unknown && runs_ours(unit)
+    }
+
+    /// The probes that are off the bus and stand with their jumper as `jumper` says, by index.
+    fn away(&self, jumper: impl Fn(Jumper) -> bool) -> Vec<usize> {
+        let here: HashSet<usize> = self
+            .entries
+            .iter()
+            .filter_map(|e| self.met_at.get(&e.port).copied())
+            .collect();
+        (0..self.met.len())
+            .filter(|index| !here.contains(index) && jumper(self.met[*index].jumper))
+            .collect()
+    }
+
+    /// Whether `unit`, arriving at `at`, is a probe on its way through its jumper, and which.
+    ///
+    /// A probe in ISP mode says nothing, so with one told to fit its jumper and gone from the bus,
+    /// the one that arrives is taken for it, on any port: every port of a hub is as likely, and
+    /// with a single cable every probe has the same one. The port has to match where a stranger
+    /// is as likely: in a batch that takes any probe in ISP mode, and after a failure, which can
+    /// take a probe off the bus with nobody near it.
+    ///
+    /// A flashed probe is known by its port when it comes back, since its serial is new and
+    /// another probe may run the image already.
+    fn jumper_tie(&self, at: &str, unit: &Unit, verdict: &Verdict) -> Option<(Tie, usize)> {
+        let last_here = |of: &[usize]| of.iter().copied().find(|i| self.met[*i].port == at);
+        let flashed = || last_here(&self.away(|j| j == Jumper::ToComeOff));
+        if unit.is_bootloader() {
+            let asked = self.away(|j| j == Jumper::Asked);
+            let strangers = self.filter.bootloaders;
+            let skipped = |i: &usize| !strangers && self.met[*i].ended == Some(Settled::Skipped);
+            let fitted = last_here(&asked).or_else(|| asked.iter().copied().find(skipped));
+            return match fitted {
+                Some(index) => Some((Tie::Fitted, index)),
+                None if strangers => None,
+                None => flashed().map(|index| (Tie::StillFitted, index)),
+            };
+        }
+        if *verdict != Verdict::Current && !self.may_run_the_file(unit) {
+            return None;
+        }
+        match self.with_serial(unit) {
+            Some(index) => (self.met[index].jumper == Jumper::ToComeOff).then_some(index),
+            None => flashed(),
+        }
+        .map(|index| (Tie::Off, index))
+    }
+
+    /// Notes that the arrival tied to `index` could be any other probe off the bus that would look
+    /// the same, so that none of them claims what only one of them reported.
+    fn doubt(&mut self, tie: Tie, index: usize) {
+        let alike = self.away(|j| match tie {
+            Tie::Fitted => j != Jumper::None,
+            Tie::StillFitted | Tie::Off => j == Jumper::ToComeOff,
+        });
+        if alike.len() > 1 {
+            let mut before: Vec<Said> = Vec::new();
+            let mut serials: Vec<String> = Vec::new();
+            for met in alike.iter().map(|i| &self.met[*i]) {
+                for said in &met.before {
+                    if !before.contains(said) {
+                        before.push(said.clone());
+                    }
+                }
+                serials.extend(met.serials.iter().cloned());
+            }
+            for other in alike {
+                self.met[other].before.clone_from(&before);
+                self.met[other].serials.clone_from(&serials);
+            }
+        }
+        if tie == Tie::Fitted && self.filter.bootloaders {
+            self.met[index].before.clear();
+        }
+    }
+
+    /// Notes what `unit` reports as it arrives, which settles any doubt about whose serial it is.
+    fn said(&mut self, index: usize, unit: &Unit) {
+        let Some(serial) = unit.serial() else {
+            if self.met[index].before.is_empty() {
+                self.met[index].before = vec![(None, unit.state.to_string())];
+            }
+            return;
+        };
+        for met in &mut self.met {
+            met.before.retain(|(s, _)| s.as_deref() != Some(serial));
+            met.serials.retain(|s| s != serial);
+        }
+        let met = &mut self.met[index];
+        // What is left is what another probe reported.
+        if !met.before.is_empty() && met.jumper != Jumper::None {
+            met.serials.clear();
+        }
+        met.before = vec![(Some(serial.to_owned()), unit.state.to_string())];
+        met.serials.push(serial.to_owned());
+    }
+
+    /// What the probe `index` reported before it was flashed, or that it was in ISP mode where the
+    /// batch cannot be sure.
+    fn before(&self, index: usize) -> Said {
+        match self.met[index].before.as_slice() {
+            [said] => said.clone(),
+            _ => (None, State::Bootloader.to_string()),
+        }
     }
 
     /// Whether it takes no more units: stopped, or at its limit. No update is ever under way
@@ -843,13 +1122,20 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
         port: &str,
         after: Option<&Unit>,
         seconds: Option<f64>,
+        written: bool,
     ) {
         let Some(entry) = self.entries.iter().find(|e| e.port == port) else {
             return;
         };
         let (result, reason) = match &entry.status {
             Status::Updated => (Settled::Updated, None),
-            Status::JumperFitted => (Settled::JumperFitted, None),
+            Status::JumperFitted => (
+                Settled::JumperFitted,
+                Some(
+                    "flashed. Unplug it, take the jumper off and plug it in again at the same port"
+                        .to_owned(),
+                ),
+            ),
             Status::NotRestarted { maybe_jumper } => (
                 Settled::NotRestarted,
                 Some(format!(
@@ -873,6 +1159,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
             firmware_before: entry.firmware_before.clone(),
             serial_after: after.and_then(|u| u.serial().map(str::to_owned)),
             firmware_after: after.map(|u| u.state.to_string()),
+            image: written.then(|| self.armed.name.clone()),
             result,
             reason,
             seconds,
@@ -940,7 +1227,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                         })
                     }
                     Some(Status::JumperFitted) => Some(format!(
-                        "The probe at {at} is in ISP mode with its jumper fitted. The batch waits until it is unplugged; take the jumper off before plugging it in again."
+                        "The probe at {at} is flashed, and in ISP mode with its jumper fitted. The batch goes on once it is unplugged."
                     )),
                     Some(Status::NotRestarted { maybe_jumper }) => Some(format!(
                         "The probe at {at} was flashed, but {}. The batch waits until it is unplugged; plugged back in, it starts the new image.",
@@ -1058,14 +1345,24 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
             {
                 continue;
             }
+            let mut before = (unit.serial().map(str::to_owned), unit.state.to_string());
+            // Back from its jumper, so what it runs now is what it ran after.
+            let mut back = false;
             let status = if leave_alone {
                 Status::LeftAlone
             } else {
                 let verdict = judge(&unit, &self.filter, &self.armed.version);
-                let index = match self.known(&at, &unit, &verdict) {
+                let tie = self.jumper_tie(&at, &unit, &verdict);
+                let index = match tie
+                    .map(|(_, index)| index)
+                    .or_else(|| self.known(&at, &unit, &verdict))
+                {
                     Some(index) => index,
                     None => {
                         self.met.push(Met {
+                            port: at.clone(),
+                            jumper: Jumper::None,
+                            before: Vec::new(),
                             serials: Vec::new(),
                             ended: None,
                             retry: RetryState::NotNeeded,
@@ -1074,41 +1371,70 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                         self.met.len() - 1
                     }
                 };
+                match tie {
+                    Some((tie, _)) => {
+                        self.doubt(tie, index);
+                        before = self.before(index);
+                    }
+                    None => self.said(index, &unit),
+                }
                 self.met_at.insert(at.clone(), index);
                 let met = &mut self.met[index];
-                met.serials.extend(unit.serial().map(str::to_owned));
-                met.ran_ours |= matches!(
-                    unit.state,
-                    State::Probe {
-                        firmware: Firmware::Ours(_),
-                        ..
-                    }
-                );
-                match verdict {
-                    Verdict::Take if met.retry == RetryState::Attempted => Status::Skipped(
-                        "it did not come back from its update, and failed again when it was taken once more, so the batch leaves it alone".into(),
-                    ),
-                    Verdict::Take => {
+                met.port.clone_from(&at);
+                met.ran_ours |= runs_ours(&unit);
+                match (tie, verdict) {
+                    (Some((Tie::Fitted, _)), _) => {
+                        met.retry = RetryState::NotNeeded;
                         self.queue.push_back(at.clone());
                         Status::Waiting
                     }
-                    Verdict::Current => {
-                        met.retry = RetryState::NotNeeded;
-                        Status::Current
+                    (Some((Tie::StillFitted, _)), _) => Status::JumperFitted,
+                    (Some((Tie::Off, _)), _) => {
+                        met.jumper = Jumper::None;
+                        self.updated += 1;
+                        back = true;
+                        Status::Updated
                     }
-                    Verdict::Skip(reason) => Status::Skipped(reason),
+                    (None, verdict) => {
+                        // It still runs what it ran, so the one that was flashed was another.
+                        if met.jumper == Jumper::ToComeOff {
+                            met.ended = None;
+                        }
+                        met.jumper = match &verdict {
+                            Verdict::Jumper(_) => Jumper::Asked,
+                            _ if unit.is_bootloader() => Jumper::InIsp,
+                            _ => Jumper::None,
+                        };
+                        match verdict {
+                            Verdict::Take if met.retry == RetryState::Attempted => Status::Skipped(
+                                "it did not come back from its update, and failed again when it was taken once more, so the batch leaves it alone".into(),
+                            ),
+                            Verdict::Take => {
+                                self.queue.push_back(at.clone());
+                                Status::Waiting
+                            }
+                            Verdict::Current => {
+                                met.retry = RetryState::NotNeeded;
+                                Status::Current
+                            }
+                            Verdict::Jumper(reason) | Verdict::Skip(reason) => {
+                                Status::Skipped(reason)
+                            }
+                        }
+                    }
                 }
             };
+            let (serial_before, firmware_before) = before;
             self.entries.push(Entry {
                 port: at.clone(),
                 device: unit.device.clone(),
                 status,
-                serial_before: unit.serial().map(str::to_owned),
-                firmware_before: unit.state.to_string(),
+                serial_before,
+                firmware_before,
                 hardware: unit.hardware(),
                 seen: first_seen(device),
             });
-            self.settle(observer, &at, None, None);
+            self.settle(observer, &at, back.then_some(&unit), None, back);
         }
 
         let paused = self.guard(&devices);
@@ -1138,16 +1464,25 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
         let Some(unit) = detect::query_device(&self.bus, device) else {
             return Ok(());
         };
-        let verdict = judge(&unit, &self.filter, &self.armed.version);
+        let verdict = match judge(&unit, &self.filter, &self.armed.version) {
+            // One in ISP mode waits only where the batch takes it, and has nothing new to say.
+            _ if unit.is_bootloader() => Verdict::Take,
+            verdict => verdict,
+        };
         if verdict != Verdict::Take {
+            if let Verdict::Jumper(_) = verdict
+                && let Some(&index) = self.met_at.get(at)
+            {
+                self.met[index].jumper = Jumper::Asked;
+            }
             if let Some(entry) = self.entry(at) {
                 entry.status = match verdict {
                     Verdict::Current => Status::Current,
-                    Verdict::Skip(reason) => Status::Skipped(reason),
+                    Verdict::Jumper(reason) | Verdict::Skip(reason) => Status::Skipped(reason),
                     Verdict::Take => unreachable!(),
                 };
             }
-            self.settle(observer, at, None, None);
+            self.settle(observer, at, None, None, false);
             return Ok(());
         }
         // Asking took time, and a stop that arrived meanwhile must still keep the unit out of its
@@ -1168,6 +1503,10 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
         }
         let finished = self.finished_units();
         let (inner, lit, period) = (self.bus.bus, self.lit, self.timing.poll);
+        let mut writes = Writes {
+            observer: &mut *observer,
+            begun: false,
+        };
         let (result, lit) = std::thread::scope(|scope| {
             let (done, until) = mpsc::channel();
             let finished = &finished;
@@ -1178,7 +1517,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                 &unit,
                 self.armed.payload(),
                 &self.timing,
-                observer,
+                &mut writes,
                 &self.cancel,
                 &self.stop,
             );
@@ -1190,6 +1529,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
             });
             (result, lit)
         });
+        let written = writes.begun;
         self.lit = lit;
         if matches!(result, Err(UpdateError::Stopped)) {
             if let Some(i) = index {
@@ -1218,16 +1558,34 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                 }
                 Err(_) => {}
             }
+            // The old serial went with the old firmware: a probe that still reports it is another.
+            if unit.is_bootloader() && result.is_ok() {
+                met.serials.clear();
+            }
+            met.jumper = match &result {
+                Ok(Outcome::Running(_)) => Jumper::None,
+                Ok(Outcome::JumperStillFitted) => Jumper::ToComeOff,
+                // It starts the image once it is plugged in again, if no jumper keeps it from it.
+                Ok(Outcome::NotRestarted { .. }) if unit.is_bootloader() => Jumper::ToComeOff,
+                Ok(Outcome::NotRestarted { .. }) => Jumper::None,
+                Err(error) if error.asks_for_jumper() => Jumper::Asked,
+                Err(_) if met.jumper == Jumper::Asked => Jumper::Asked,
+                Err(_)
+                    if now_at
+                        .as_ref()
+                        .is_some_and(|d| d.role() == Some(Role::Bootloader)) =>
+                {
+                    Jumper::InIsp
+                }
+                Err(_) => Jumper::None,
+            };
         }
         let (status, after) = match result {
             Ok(Outcome::Running(back)) => {
                 self.updated += 1;
                 (Status::Updated, Some(*back))
             }
-            Ok(Outcome::JumperStillFitted) => {
-                self.updated += 1;
-                (Status::JumperFitted, None)
-            }
+            Ok(Outcome::JumperStillFitted) => (Status::JumperFitted, None),
             Ok(Outcome::NotRestarted { maybe_jumper }) => {
                 (Status::NotRestarted { maybe_jumper }, None)
             }
@@ -1255,7 +1613,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                 entry.device = device;
             }
         }
-        self.settle(observer, at, after.as_ref(), seconds);
+        self.settle(observer, at, after.as_ref(), seconds, written);
         looked.map(drop)
     }
 
@@ -1289,7 +1647,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
             .map(|e| e.port.clone())
             .collect();
         for at in waiting {
-            self.settle(observer, &at, None, None);
+            self.settle(observer, &at, None, None, false);
         }
         self.lit = true;
         self.blink();
@@ -1334,6 +1692,7 @@ mod tests {
             firmware_before: "stock".into(),
             serial_after: None,
             firmware_after: None,
+            image: None,
             result: Settled::Updated,
             reason: None,
             seconds: None,
