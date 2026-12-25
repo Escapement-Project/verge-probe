@@ -242,6 +242,8 @@ pub(crate) enum Event {
     Unplug,
     /// The ISP jumper goes on or comes off, for the next start.
     Jumper(bool),
+    /// Its capture gets an acquisition fault.
+    EnergyFault,
 }
 
 #[derive(Deserialize)]
@@ -377,6 +379,10 @@ impl World {
         }
         match event {
             Event::Jumper(fitted) => self.units[unit].jumper = fitted,
+            Event::EnergyFault => {
+                let now = self.now;
+                self.units[unit].energy.fail(now);
+            }
             Event::PlugIn => {
                 let u = &mut self.units[unit];
                 u.plugged = true;
@@ -729,6 +735,14 @@ pub const SCENARIOS: &[(&str, &str)] = &[
     ("ours-pro", "one MCU-Link Pro running a current Verge image"),
     ("ours-pro-powered", "the same with its target supply on"),
     (
+        "ours-pro-powered-fault",
+        "a Pro with its target supply on, whose capture fails at 1 s",
+    ),
+    (
+        "ours-pro-powered-edge-loss",
+        "a Pro with its target supply on, losing its first DIO edges",
+    ),
+    (
         "ours-pro-old-aux",
         "a Pro whose Verge Aux predates DIO commands",
     ),
@@ -1027,6 +1041,11 @@ impl SimBus {
         world.units[unit].energy.fail(now);
     }
 
+    /// The same, `after` from now.
+    pub fn fail_energy_later(&self, after: Duration, unit: usize) {
+        self.world().schedule(after, unit, Event::EnergyFault);
+    }
+
     /// Gives a unit's stock firmware this USB product string, whatever its board.
     pub fn set_stock_product(&self, unit: usize, product: &str) {
         self.world().units[unit].stock_product = Some(product.to_owned());
@@ -1096,10 +1115,15 @@ impl SimBus {
                 let unit = bus.add_ours("26ea505");
                 bus.set_board(unit, crate::dap::Ours::BOARD_MCU_LINK_PRO);
             }
-            "ours-pro-powered" => {
+            "ours-pro-powered" | "ours-pro-powered-fault" | "ours-pro-powered-edge-loss" => {
                 let unit = bus.add_ours("26ea505");
                 bus.set_board(unit, crate::dap::Ours::BOARD_MCU_LINK_PRO);
                 bus.world().units[unit].energy.supply_on = true;
+                bus.world().units[unit].energy.lose_next_edges =
+                    name == "ours-pro-powered-edge-loss";
+                if name == "ours-pro-powered-fault" {
+                    bus.fail_energy_later(Duration::from_secs(1), unit);
+                }
             }
             "ours-pro-debugger" => {
                 let unit = bus.add_ours("26ea505");
