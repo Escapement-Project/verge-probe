@@ -15,6 +15,8 @@ pub struct WakeUp {
     pub charge: f64,
     /// Nothing was lost since the wake-up before it started.
     follows: bool,
+    /// The samples asleep before it, and their sum.
+    slept: (u64, f64),
 }
 
 /// The whole wake-ups of a recording, in time order.
@@ -36,6 +38,8 @@ pub struct Averages {
     pub charge: f64,
     /// The one awake the longest, the first of several.
     pub longest: WakeUp,
+    /// The current between them, in amps. Of a single one, the whole recording's.
+    pub asleep: f64,
 }
 
 impl WakeUps {
@@ -105,12 +109,6 @@ impl WakeUps {
         &self.found
     }
 
-    /// The average current between them, in amps.
-    #[must_use]
-    pub fn asleep(&self) -> f64 {
-        self.asleep
-    }
-
     /// Those that start and end inside `interval`, on average. `None` if there are none.
     #[must_use]
     pub fn over(&self, interval: &Range<i64>) -> Option<Averages> {
@@ -119,7 +117,7 @@ impl WakeUps {
             .found
             .partition_point(|w| w.start + w.awake <= interval.end);
         let within = self.found.get(from..to)?;
-        let first = within.first()?;
+        let (first, last) = (within.first()?, within.last()?);
         let (mut cycles, mut between) = (0u64, 0);
         for pair in within.windows(2) {
             if pair[1].follows {
@@ -128,7 +126,14 @@ impl WakeUps {
             }
         }
         let n = within.len() as f64;
+        let slept = last.slept.0 - first.slept.0;
+        let asleep = if within.len() == self.found.len() || slept == 0 {
+            self.asleep
+        } else {
+            (last.slept.1 - first.slept.1) / slept as f64
+        };
         Some(Averages {
+            asleep,
             count: within.len(),
             every: (cycles > 0).then(|| between as f64 / cycles as f64),
             awake: within.iter().map(|w| w.awake).sum::<i64>() as f64 / n,
@@ -163,6 +168,7 @@ enum State {
         since: i64,
         charge: f64,
         follows: bool,
+        slept: (u64, f64),
     },
 }
 
@@ -204,6 +210,7 @@ impl Finder {
                     since: tick,
                     charge: amps * self.period,
                     follows: std::mem::replace(&mut self.started, true),
+                    slept: (self.asleep.0, self.asleep.1),
                 };
                 return;
             }
@@ -216,11 +223,13 @@ impl Finder {
                 since,
                 charge,
                 follows,
+                slept,
             } => self.found.push(WakeUp {
                 start: *since,
                 awake: tick - *since,
                 charge: *charge,
                 follows: *follows,
+                slept: *slept,
             }),
         }
         self.state = State::Asleep;
@@ -294,7 +303,7 @@ mod tests {
         let w = averages(&amps, &[]);
         assert_eq!((w.count, w.every, w.awake), (10, Some(100.0), 10.0));
         assert!((w.charge - 50e-3).abs() < 1e-9, "{w:?}");
-        assert!((found(&amps, &[]).unwrap().asleep() - 20e-6).abs() < 1e-12);
+        assert!((w.asleep - 20e-6).abs() < 1e-12);
     }
 
     /// The radio's bursts on top of the processor's current are one wake-up, not several.
@@ -389,5 +398,24 @@ mod tests {
         assert_eq!(all.over(&(149..255)).unwrap().count, 1);
         let longest = all.over(&(0..1000)).unwrap().longest;
         assert_eq!((longest.start, longest.awake), (540, 40));
+    }
+
+    /// The board sleeps deeper in its second half.
+    #[test]
+    fn a_parts_sleep_is_its_own() {
+        let amps: Vec<f64> = (0..1000)
+            .map(|i| match (i + 50) % 100 {
+                0..10 => 5e-3,
+                _ if i < 500 => 40e-6,
+                _ => 10e-6,
+            })
+            .collect();
+        let all = found(&amps, &[]).unwrap();
+        for (part, amps) in [(40..470, 40e-6), (540..970, 10e-6)] {
+            let asleep = all.over(&part).unwrap().asleep;
+            assert!((asleep / amps - 1.0).abs() < 1e-9, "{asleep}");
+        }
+        let whole = all.over(&(0..1000)).unwrap().asleep;
+        assert!((whole / 25e-6 - 1.0).abs() < 1e-9, "{whole}");
     }
 }

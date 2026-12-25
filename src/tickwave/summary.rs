@@ -1,9 +1,11 @@
 //! What a recording says in a few figures: the current on average, the wake-ups, each pin's rate.
 
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use escapement_tickwave_format::model::Ratio;
 use escapement_tickwave_view::spans::ChannelPlace;
 use escapement_tickwave_view::{Cache, Recording};
 
@@ -61,6 +63,23 @@ pub struct Cycle {
 }
 
 impl Cycle {
+    /// Of the wake-ups that start and end inside `interval`, in ticks of `timebase`.
+    #[must_use]
+    pub fn over(found: &WakeUps, interval: &Range<i64>, timebase: Ratio) -> Option<Cycle> {
+        let w = found.over(interval)?;
+        let seconds = |ticks: f64| ticks * timebase.den() as f64 / timebase.num() as f64;
+        Some(Cycle {
+            asleep_amps: w.asleep,
+            wake_ups: w.count,
+            every: w.every.map(seconds),
+            awake: seconds(w.awake),
+            coulombs: seconds(w.charge),
+            longest_at: seconds(w.longest.start as f64),
+            longest: seconds(w.longest.awake as f64),
+            longest_coulombs: seconds(w.longest.charge),
+        })
+    }
+
     /// The current while awake.
     #[must_use]
     pub fn awake_amps(&self) -> f64 {
@@ -146,21 +165,9 @@ fn energy(
     else {
         return Ok(None);
     };
-    let found = WakeUps::find(|f| f(recording), i, cancel)?;
-    let cycle = found.and_then(|found| {
-        let w = found.over(&whole)?;
-        Some(Cycle {
-            asleep_amps: found.asleep(),
-            wake_ups: w.count,
-            every: w.every.map(seconds),
-            awake: seconds(w.awake),
-            coulombs: seconds(w.charge),
-            longest_at: seconds(w.longest.start as f64),
-            longest: seconds(w.longest.awake as f64),
-            longest_coulombs: seconds(w.longest.charge),
-        })
-    });
     let timebase = recording.timebase();
+    let cycle = WakeUps::find(|f| f(recording), i, cancel)?
+        .and_then(|found| Cycle::over(&found, &whole, timebase));
     Ok(Some(Energy {
         samples: current.samples,
         unmeasured: seconds(current.unmeasured(&whole, &whole).as_f64()).max(0.0),
