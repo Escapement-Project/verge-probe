@@ -221,6 +221,8 @@ pub struct SimUnit {
     pub dio_disabled: bool,
     /// Whether ours takes markers (`0x94`), which images from before them answer as unknown.
     pub marks: bool,
+    /// Whether a Pro's image can read the analog input with a capture (`0x90` mode 16).
+    pub analog_input: bool,
     /// Each DIO pin's output level, which a restart clears.
     pub dio_levels: u8,
     /// What something attached holds the DIO pins at, which an input reads: low, the Pro's own
@@ -747,6 +749,10 @@ pub const SCENARIOS: &[(&str, &str)] = &[
         "a Pro whose Verge Aux predates DIO commands",
     ),
     (
+        "ours-pro-no-analog",
+        "a Pro whose image predates the analog input, its target supply on",
+    ),
+    (
         "ours-pro-edge-loss",
         "a Pro reporting one interval of lost DIO edges",
     ),
@@ -879,6 +885,7 @@ impl SimBus {
             dio_aux: true,
             dio_disabled: false,
             marks: true,
+            analog_input: true,
             dio_levels: 0,
             dio_held: 0,
             no_energy: false,
@@ -1164,6 +1171,12 @@ impl SimBus {
                 bus.world().units[unit].dio_aux = name != "ours-pro-old-aux";
                 bus.world().units[unit].marks = name != "ours-pro-old-aux";
                 bus.world().units[unit].dio_disabled = name == "ours-pro-j15";
+            }
+            "ours-pro-no-analog" => {
+                let unit = bus.add_ours("26ea505");
+                bus.set_board(unit, crate::dap::Ours::BOARD_MCU_LINK_PRO);
+                bus.world().units[unit].energy.supply_on = true;
+                bus.world().units[unit].analog_input = false;
             }
             "ours-pro-edge-loss" => {
                 let unit = bus.add_ours("26ea505");

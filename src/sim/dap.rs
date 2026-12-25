@@ -8,9 +8,9 @@ use super::{Event, Mode, SimFirmware, SimUnit, World};
 use crate::dap::{self, DapLink, LinkError};
 use crate::daplink_rs;
 use crate::protocol::{
-    CAP_CALIBRATED_ENERGY, CAP_CAPTURE_ID, CAP_DIO_AUX, CAP_DIO_STREAM, CAP_ENERGY_ACCUMULATOR,
-    CAP_ENERGY_CAPTURE, CAP_ENERGY_RANGES, CAP_MARKS, CAP_TARGET_POWER, ENERGY_COMMAND,
-    MARK_COMMAND, TARGET_POWER_COMMAND,
+    CAP_ANALOG_INPUT, CAP_CALIBRATED_ENERGY, CAP_CAPTURE_ID, CAP_DIO_AUX, CAP_DIO_STREAM,
+    CAP_ENERGY_ACCUMULATOR, CAP_ENERGY_CAPTURE, CAP_ENERGY_RANGES, CAP_MARKS, CAP_TARGET_POWER,
+    ENERGY_COMMAND, MARK_COMMAND, TARGET_POWER_COMMAND,
 };
 
 /// Each command costs this much simulated time.
@@ -23,6 +23,11 @@ const AUX_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const DIO_PINS: u8 = 0x0F;
 const PRO_GROUPS: [u8; 2] = [0x07, 0x08];
 const J8_GROUPS: [u8; 4] = [0x01, 0x02, 0x04, 0x08];
+
+/// Whether a unit's image has `0x90` mode `mode`.
+fn knows_energy_mode(u: &SimUnit, mode: u8) -> bool {
+    mode < 8 || (u.marks && (mode != 16 || u.analog_input))
+}
 
 /// The groups of a unit with DIO pins: a Pro without J15, or a standalone MCU-Link.
 fn dio_groups(u: &SimUnit) -> Option<&'static [u8]> {
@@ -184,6 +189,11 @@ fn answer(world: &mut World, unit: usize, request: &[u8]) -> Vec<u8> {
                                 } else {
                                     0
                                 }
+                                | if knows_energy_mode(&world.units[unit], 16) {
+                                    CAP_ANALOG_INPUT
+                                } else {
+                                    0
+                                }
                         } else {
                             0
                         };
@@ -220,7 +230,7 @@ fn answer(world: &mut World, unit: usize, request: &[u8]) -> Vec<u8> {
             }
             _ => vec![dap::ID_DAP_INVALID],
         },
-        [ENERGY_COMMAND, mode, ..] if *mode >= 8 && !world.units[unit].marks => {
+        [ENERGY_COMMAND, mode, ..] if !knows_energy_mode(&world.units[unit], *mode) => {
             vec![ENERGY_COMMAND, 0xff]
         }
         [ENERGY_COMMAND, request @ ..] => match &firmware {
@@ -328,6 +338,9 @@ pub struct SimAux {
 
 /// While the host waits on IN, simulated time passes in steps of this, and the stream with it.
 const WAIT_STEP: Duration = Duration::from_millis(10);
+/// The same for a stream with the analog input: at 100,000 pairs a second, 10 ms of its shorter
+/// messages is more than [`KEPT_PAIRS_MESSAGES`].
+const ANALOG_WAIT_STEP: Duration = Duration::from_millis(5);
 
 /// The pairs messages the probe keeps for a host that has not read them: 16 places, two kept for a
 /// header and an end. It drops new pairs messages while they are full (docs/host-interface.md,
@@ -386,7 +399,7 @@ impl crate::verge_aux::AuxLink for SimAux {
         unit.energy.dio_levels = unit.dio_levels;
         unit.energy.dio_held = unit.dio_held;
         let messages = match request {
-            [ENERGY_COMMAND, mode, ..] if *mode >= 8 && !unit.marks => {
+            [ENERGY_COMMAND, mode, ..] if !knows_energy_mode(unit, *mode) => {
                 vec![vec![ENERGY_COMMAND, 0xff]]
             }
             [ENERGY_COMMAND, 9, rate @ .., pins] if rate.len() == 4 => unit
@@ -455,7 +468,9 @@ impl crate::verge_aux::AuxLink for SimAux {
                 if waited >= timeout || (energy.stream.is_none() && energy.dio_stream.is_none()) {
                     return Err(LinkError::Timeout);
                 }
-                let step = WAIT_STEP.min(timeout - waited);
+                let analog = energy.capture.is_some_and(|capture| capture.analog);
+                let step = if analog { ANALOG_WAIT_STEP } else { WAIT_STEP };
+                let step = step.min(timeout - waited);
                 waited += step;
                 world.advance(step)
             };

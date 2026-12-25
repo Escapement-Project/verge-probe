@@ -25,11 +25,15 @@ pub const DIO_TIME: u8 = 0xA6;
 pub const LABEL_MAX: usize = 32;
 
 const HEADER_BYTES: usize = 103;
+/// The header of a stream with the analog input in it, whose pairs are longer.
+const ANALOG_FORMAT: u8 = 6;
+const ANALOG_HEADER_BYTES: usize = 105;
 const DIO_HEADER_BYTES: usize = 10;
 const DIO_LOST_BYTES: usize = 19;
 const DIO_TIME_BYTES: usize = 10;
 const PAIRS_FIXED: usize = 16;
 const PAIR_BYTES: usize = 5;
+const ANALOG_PAIR_BYTES: usize = 7;
 const END_BYTES: usize = 6;
 /// A DIO stream's end, which carries its time: no pair marks it.
 const DIO_END_BYTES: usize = 14;
@@ -105,6 +109,10 @@ pub struct Header {
     /// stays high across a pause.
     #[serde(default)]
     pub high_range_only: bool,
+    /// The analog input's full scale at its pin, in millivolts, where the capture reads the input
+    /// (`0x90` mode 16): [`Pairs::analog`]'s codes are 65,536ths of it.
+    #[serde(default)]
+    pub analog_full_scale_mv: Option<u16>,
 }
 
 impl Header {
@@ -173,7 +181,7 @@ pub struct Pair {
     pub under_range: bool,
 }
 
-/// Up to 99 evenly spaced pairs.
+/// Up to 99 evenly spaced pairs, or 70 with the analog input's codes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Pairs {
@@ -182,6 +190,10 @@ pub struct Pairs {
     /// The first pair's time, in ns since the capture started.
     pub time_ns: u64,
     pub pairs: Vec<Pair>,
+    /// The analog input's raw code with each pair, or empty where the capture doesn't read the
+    /// input.
+    #[serde(default)]
+    pub analog: Vec<u16>,
 }
 
 impl Pairs {
@@ -196,7 +208,15 @@ impl Pairs {
             first_sequence,
             time_ns,
             pairs,
+            analog: Vec::new(),
         }
+    }
+
+    /// The same message with the analog input's code for each pair.
+    #[must_use]
+    pub fn with_analog(mut self, codes: Vec<u16>) -> Pairs {
+        self.analog = codes;
+        self
     }
 
     /// The capture paused before the first pair: a pair waiting for the next one's current kept
@@ -430,8 +450,48 @@ fn points(bytes: &[u8], at: usize) -> Vec<CalibrationPoint> {
         .collect()
 }
 
-/// One message from the auxiliary interface's IN endpoint.
+fn pair(bytes: &[u8]) -> Pair {
+    Pair {
+        voltage_code: u16_at(bytes, 0),
+        current_code: u16_at(bytes, 2),
+        low: bytes[4] & 1 != 0,
+        under_range: bytes[4] & 2 != 0,
+    }
+}
+
+/// Reads the messages from the auxiliary interface's IN endpoint, in the order they came. Only a
+/// stream's header says how long its pairs are, so one parser reads a stream from its header on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Parser {
+    /// The last header was [`ANALOG_FORMAT`].
+    analog: bool,
+}
+
+impl Parser {
+    /// The next message. One that doesn't parse leaves the parser ready for the one after.
+    pub fn parse(&mut self, bytes: &[u8]) -> Result<Message, StreamError> {
+        self.pass(bytes);
+        read(bytes, self.analog)
+    }
+
+    /// Takes in a message nobody reads, which can be the header the ones after it need.
+    pub(crate) fn pass(&mut self, bytes: &[u8]) {
+        if let [HEADER, format, ..] = bytes {
+            self.analog = *format == ANALOG_FORMAT;
+        }
+    }
+}
+
+/// One message of a stream without the analog input. [`Parser`] reads every stream; this refuses
+/// the header of one with the input, whose pairs it can't read.
 pub fn parse(bytes: &[u8]) -> Result<Message, StreamError> {
+    match bytes {
+        [HEADER, ANALOG_FORMAT, ..] => Err(StreamError::Format(ANALOG_FORMAT)),
+        _ => read(bytes, false),
+    }
+}
+
+fn read(bytes: &[u8], analog: bool) -> Result<Message, StreamError> {
     let short = || StreamError::Short(bytes.len());
     match bytes.first() {
         Some(&HEADER) if bytes.get(1) == Some(&5) => {
@@ -446,12 +506,13 @@ pub fn parse(bytes: &[u8]) -> Result<Message, StreamError> {
             }))
         }
         Some(&HEADER) => {
-            match bytes.get(1) {
-                Some(4) => {}
+            let size = match bytes.get(1) {
+                Some(4) => HEADER_BYTES,
+                Some(&ANALOG_FORMAT) => ANALOG_HEADER_BYTES,
                 Some(&other) => return Err(StreamError::Format(other)),
                 None => return Err(short()),
-            }
-            if bytes.len() < HEADER_BYTES {
+            };
+            if bytes.len() < size {
                 return Err(short());
             }
             let capture_id =
@@ -479,6 +540,8 @@ pub fn parse(bytes: &[u8]) -> Result<Message, StreamError> {
                 rearm_between_pairs: flags & 1 != 0,
                 previous_shunt_nanoamps: (flags & 2 != 0).then_some(u32_at(bytes, 99)),
                 high_range_only: flags & 4 != 0,
+                analog_full_scale_mv: (size == ANALOG_HEADER_BYTES)
+                    .then(|| u16_at(bytes, HEADER_BYTES)),
             }))
         }
         Some(&PAIRS) => {
@@ -486,24 +549,36 @@ pub fn parse(bytes: &[u8]) -> Result<Message, StreamError> {
                 return Err(short());
             }
             let count = usize::from(u16_at(bytes, 14));
-            if bytes.len() < PAIRS_FIXED + count * PAIR_BYTES {
+            let size = if analog {
+                ANALOG_PAIR_BYTES
+            } else {
+                PAIR_BYTES
+            };
+            let Some(body) = bytes.get(PAIRS_FIXED..PAIRS_FIXED + count * size) else {
                 return Err(short());
-            }
+            };
+            let (pairs, analog) = if analog {
+                let samples = body.as_chunks::<ANALOG_PAIR_BYTES>().0;
+                (
+                    samples.iter().map(|sample| pair(sample)).collect(),
+                    samples
+                        .iter()
+                        .map(|sample| u16_at(sample, PAIR_BYTES))
+                        .collect(),
+                )
+            } else {
+                let samples = body.as_chunks::<PAIR_BYTES>().0;
+                (
+                    samples.iter().map(|sample| pair(sample)).collect(),
+                    Vec::new(),
+                )
+            };
             Ok(Message::Pairs(Pairs {
                 flags: bytes[1],
                 first_sequence: u32_at(bytes, 2),
                 time_ns: u64::from_le_bytes(bytes[6..14].try_into().expect("eight bytes")),
-                pairs: bytes[PAIRS_FIXED..PAIRS_FIXED + count * PAIR_BYTES]
-                    .as_chunks::<PAIR_BYTES>()
-                    .0
-                    .iter()
-                    .map(|pair| Pair {
-                        voltage_code: u16_at(pair, 0),
-                        current_code: u16_at(pair, 2),
-                        low: pair[4] & 1 != 0,
-                        under_range: pair[4] & 2 != 0,
-                    })
-                    .collect(),
+                pairs,
+                analog,
             }))
         }
         Some(&END) => {
@@ -596,6 +671,22 @@ pub fn parse(bytes: &[u8]) -> Result<Message, StreamError> {
 #[must_use]
 pub fn millivolts(voltage_code: u16, full_scale_mv: u16) -> u32 {
     (u32::from(voltage_code) * 2 * u32::from(full_scale_mv)) >> 16
+}
+
+/// The analog input's voltage at its pin, in microvolts, for a raw code and the header's
+/// [`Header::analog_full_scale_mv`]. The input isn't calibrated.
+#[must_use]
+pub fn analog_microvolts(code: u16, full_scale_mv: u16) -> u32 {
+    ((u64::from(code) * u64::from(full_scale_mv) * 1000 + 32_768) >> 16) as u32
+}
+
+/// What the analog input read over a stream or a recording, in volts at its pin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct AnalogInput {
+    pub lowest: f64,
+    pub highest: f64,
+    pub mean: f64,
 }
 
 /// Step 4: the voltage divider's own current through the sense resistor, taken off.
@@ -719,6 +810,7 @@ struct Waiting {
     shunt_nanoamps: u32,
     low: bool,
     under_range: bool,
+    analog: u16,
     /// The previous pair's share of the stand-in, and its current: 0 but for a switch up after a pair.
     weight_q16: u16,
     before_nanoamps: u32,
@@ -748,6 +840,8 @@ pub struct Converter {
     waiting: Option<Waiting>,
     total: Total,
     samples: Vec<Sample>,
+    /// The analog input's code for each of `samples`, or empty where the capture doesn't read it.
+    codes: Vec<u16>,
 }
 
 impl Converter {
@@ -769,6 +863,7 @@ impl Converter {
             waiting: None,
             total: Total::default(),
             samples: Vec::new(),
+            codes: Vec::new(),
         }
     }
 
@@ -803,6 +898,9 @@ impl Converter {
             range: CurrentRange::new(pair.low),
             under_range: pair.under_range,
         });
+        if self.header.analog_full_scale_mv.is_some() {
+            self.codes.push(pair.analog);
+        }
     }
 
     /// A pause: a waiting pair keeps its own current, the range before is low again unless the
@@ -816,7 +914,7 @@ impl Converter {
     }
 
     /// One pair into the total, step 5 included.
-    fn add(&mut self, pair: &Pair, sequence: u32, time_ns: u64) {
+    fn add(&mut self, pair: &Pair, analog: u16, sequence: u32, time_ns: u64) {
         let reading = self.reading(pair);
         let before = self.before.replace(reading.shunt_nanoamps);
         let up_after_a_pair = !pair.low && before.is_some();
@@ -827,6 +925,7 @@ impl Converter {
             shunt_nanoamps: reading.shunt_nanoamps,
             low: pair.low,
             under_range: pair.under_range,
+            analog,
             weight_q16: if up_after_a_pair {
                 self.switch_weight_q16
             } else {
@@ -862,7 +961,9 @@ impl Converter {
         }
         for (index, pair) in pairs.pairs.iter().enumerate() {
             let sequence = pairs.first_sequence.wrapping_add(index as u32);
-            self.add(pair, sequence, pairs.time_of(index, &self.header));
+            // A parsed message has a code for every pair where the header has the input.
+            let analog = pairs.analog.get(index).copied().unwrap_or(0);
+            self.add(pair, analog, sequence, pairs.time_of(index, &self.header));
         }
     }
 
@@ -884,12 +985,23 @@ impl Converter {
     /// The pairs the total has counted since the last call, in order. A pair waiting at a range
     /// switch comes with the pair after it, or at [`Converter::end`].
     pub fn take_samples(&mut self) -> Vec<Sample> {
+        self.codes.clear();
         std::mem::take(&mut self.samples)
+    }
+
+    /// [`Converter::take_samples`], and the analog input's raw code for each, or no codes where the
+    /// capture doesn't read the input.
+    pub fn take_samples_with_analog(&mut self) -> (Vec<Sample>, Vec<u16>) {
+        (
+            std::mem::take(&mut self.samples),
+            std::mem::take(&mut self.codes),
+        )
     }
 
     /// [`Converter::take_samples`] for a caller that only looks at them: the converter keeps their
     /// room for the next.
     pub fn drain_samples(&mut self) -> impl Iterator<Item = Sample> + '_ {
+        self.codes.clear();
         self.samples.drain(..)
     }
 

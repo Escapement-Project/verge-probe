@@ -78,7 +78,30 @@ fn header(shape: Shape) -> Header {
         rearm_between_pairs: false,
         previous_shunt_nanoamps: None,
         high_range_only: false,
+        analog_full_scale_mv: None,
     }
+}
+
+/// The analog input's code with the pair of a sequence number: no two pairs near each other share
+/// one, so a code beside another pair shows.
+fn input_code(sequence: u32) -> u16 {
+    (sequence.wrapping_mul(2_654_435_761) >> 16) as u16
+}
+
+/// `messages` from a capture that reads the analog input too.
+fn with_input(mut messages: Vec<Message>) -> Vec<Message> {
+    for message in &mut messages {
+        match message {
+            Message::Header(header) => header.analog_full_scale_mv = Some(6_000),
+            Message::Pairs(pairs) => {
+                pairs.analog = (0..pairs.pairs.len() as u32)
+                    .map(|k| input_code(pairs.first_sequence.wrapping_add(k)))
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    messages
 }
 
 /// A stream as the probe sends one: pairs at the period with losses, pauses and holds, range
@@ -473,19 +496,32 @@ fn ticks_round_trip_through_the_probes_ns() {
     }
 }
 
+/// A pair's tick, V, I and, in a recording with the analog input, the input's code.
+type Row = (i64, u64, u64, Option<u64>);
+
 /// Each sample's tick and codes, and each marker's start, from a finished file.
-fn content(file: &[u8]) -> (Vec<(i64, u64, u64)>, Vec<i64>, usize) {
+fn content(file: &[u8]) -> (Vec<Row>, Vec<i64>, usize) {
     let d = decode(file);
     let ChannelKind::Analog { first, period, .. } = &d.header.channels[V].data else {
         panic!("analog");
     };
     let breaks = &d.breaks[V];
+    let input = d.header.channels.iter().position(|c| c.name == AIN);
+    if let Some(input) = input {
+        assert_eq!(laid(&d, input), laid(&d, V), "the input lies as V does");
+        assert_eq!(d.codes[input].len(), d.codes[V].len());
+    }
     let samples = (0..d.codes[V].len())
         .map(|i| {
             let at = Grid::new(*period, None)
                 .unwrap()
                 .sample_tick(*first, breaks, i as u64);
-            (at, d.codes[V][i], d.codes[I][i])
+            (
+                at,
+                d.codes[V][i],
+                d.codes[I][i],
+                input.map(|c| d.codes[c][i]),
+            )
         })
         .collect();
     let mut markers: Vec<i64> = d
@@ -495,6 +531,241 @@ fn content(file: &[u8]) -> (Vec<(i64, u64, u64)>, Vec<i64>, usize) {
         .collect();
     markers.sort_unstable();
     (samples, markers, d.blocks[V])
+}
+
+/// Where an analog channel's samples lie: the first's tick, the period, how many, the samples lost
+/// before the first and after the last, and the breaks.
+fn laid(d: &Decoded, c: usize) -> (i64, Ratio, u64, u64, u64, Vec<Break>) {
+    let ChannelKind::Analog {
+        first,
+        period,
+        count,
+        lost_before,
+        lost_after,
+        ..
+    } = &d.header.channels[c].data
+    else {
+        panic!("analog");
+    };
+    let breaks = d.breaks[c].clone();
+    (*first, *period, *count, *lost_before, *lost_after, breaks)
+}
+
+/// The analog input's samples lie on V's and I's ticks through losses, pauses, holds and range
+/// switches, each beside the pair it came with, and every other channel is as without it.
+#[test]
+fn the_analog_input_lies_beside_the_pair_it_came_with() {
+    let mut breaks = 0;
+    for shape in shapes() {
+        let messages = with_input(stream(shape));
+        let Message::Header(header) = &messages[0] else {
+            panic!("a header first");
+        };
+        let file = encode(&messages);
+        let (samples, ..) = content(&file);
+        let sent: Vec<(i64, Option<u64>)> = messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Pairs(pairs) => Some(pairs),
+                _ => None,
+            })
+            .flat_map(|pairs| {
+                (0..pairs.pairs.len()).map(|k| {
+                    let at = tick(pairs.time_of(k, header), CLOCK);
+                    (at, Some(u64::from(pairs.analog[k])))
+                })
+            })
+            .collect();
+        let placed: Vec<(i64, Option<u64>)> = samples.iter().map(|s| (s.0, s.3)).collect();
+        assert_eq!(placed, sent, "seed {}", shape.seed);
+
+        let (with, without) = (decode(&file), decode(&encode(&stream(shape))));
+        let n = without.header.channels.len();
+        assert_eq!(with.header.channels[..n], without.header.channels[..]);
+        assert_eq!(with.header.length, without.header.length);
+        assert_eq!(with.codes[..n], without.codes[..]);
+        assert_eq!(with.edges[..n], without.edges[..]);
+        assert_eq!(with.gaps[..n], without.gaps[..]);
+        assert_eq!(with.breaks[..n], without.breaks[..]);
+        breaks += without.breaks[V].len();
+
+        let input = &with.header.channels[n];
+        let ChannelKind::Analog { unit, coding, .. } = &input.data else {
+            panic!("analog");
+        };
+        assert_eq!((input.name.as_str(), unit.as_str()), ("AIN", "V"));
+        let AnalogCoding::Int(coding) = coding else {
+            panic!("{coding:?}");
+        };
+        assert_eq!((coding.bits, coding.signed), (16, false));
+        assert_eq!(coding.scale, Exact::new(3, 32_768));
+        assert_eq!(
+            header_from(&with.header.sources[0].extra).as_ref(),
+            Some(header)
+        );
+        assert_eq!(with.header.sources[0].extra["stream_format"], "6");
+    }
+    assert!(breaks > 100, "only {breaks} breaks");
+}
+
+/// A code for a pair the message doesn't have, or none for one it has, moves no other.
+#[test]
+fn a_message_with_too_few_or_too_many_codes_keeps_the_others_in_place() {
+    let messages = with_input(stream(shapes()[3]));
+    let (whole, ..) = content(&encode(&messages));
+    for (change, zero) in [(1i32, false), (-1, true)] {
+        let mut messages = messages.clone();
+        let mut at = None;
+        let mut before = 0;
+        for message in &mut messages {
+            let Message::Pairs(pairs) = message else {
+                continue;
+            };
+            before += pairs.pairs.len();
+            if before > 200 {
+                if change > 0 {
+                    pairs.analog.push(1);
+                } else {
+                    pairs.analog.pop();
+                }
+                at = Some(before - 1);
+                break;
+            }
+        }
+        let (mut changed, ..) = content(&encode(&messages));
+        let at = at.unwrap();
+        if zero {
+            assert_eq!(changed[at].3, Some(0));
+            changed[at].3 = whole[at].3;
+        }
+        assert_eq!(changed, whole);
+    }
+}
+
+/// The analog channels of the sigrok session at `path`, by name.
+fn sigrok_analog(path: &Path) -> BTreeMap<String, Vec<f32>> {
+    let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let mut read = |name: &str| {
+        let mut bytes = Vec::new();
+        zip.by_name(name).ok()?.read_to_end(&mut bytes).unwrap();
+        Some(bytes)
+    };
+    let metadata = String::from_utf8(read("metadata").unwrap()).unwrap();
+    let names = metadata.lines().filter_map(|line| {
+        let (index, name) = line.strip_prefix("analog")?.split_once('=')?;
+        Some((index.parse::<usize>().ok()?, name.to_owned()))
+    });
+    names
+        .map(|(index, name)| {
+            let floats = (1..)
+                .map_while(|chunk| read(&format!("analog-1-{index}-{chunk}")))
+                .flat_map(|bytes| {
+                    let floats = bytes.as_chunks::<4>().0.iter();
+                    floats.map(|b| f32::from_le_bytes(*b)).collect::<Vec<f32>>()
+                })
+                .collect();
+            (name, floats)
+        })
+        .collect()
+}
+
+/// The exports of a recording with the analog input hold what a CSV or a sigrok session written as
+/// the stream came does: every pair with its own reading.
+#[test]
+fn an_export_reads_the_analog_input_as_a_direct_recording_writes_it() {
+    use crate::record::{Format, Writer};
+    use escapement_tickwave_view::{Cache, Recording};
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    for shape in shapes().into_iter().step_by(3) {
+        let messages = with_input(stream(shape));
+        let recording =
+            Recording::open(std::sync::Arc::new(encode(&messages)), Cache::new(64 << 20)).unwrap();
+        for (format, extension) in [(Format::Csv, "csv"), (Format::Sigrok, "sr")] {
+            let name = |what| {
+                dir.path()
+                    .join(format!("{what}-{}.{extension}", shape.seed))
+            };
+            let (direct, exported) = (name("direct"), name("exported"));
+            let mut writer = Writer::create(&direct, format, Context::default()).unwrap();
+            for message in messages.clone() {
+                writer.send(message).unwrap();
+            }
+            writer.finish().unwrap();
+            let csv = format == Format::Csv;
+            export(&recording, &exported, csv, 0..i64::MAX / 4, &cancel).unwrap();
+            if !csv {
+                let direct = sigrok_analog(&direct);
+                assert_eq!(direct.keys().collect::<Vec<_>>(), ["AIN", "V", "mA"]);
+                assert_eq!(direct["AIN"].len(), direct["V"].len());
+                assert!(direct == sigrok_analog(&exported), "seed {}", shape.seed);
+                continue;
+            }
+            // The rows of edges can differ between the two, and a time by the ns its tick rounds.
+            let rows = |path: &Path| -> Vec<Vec<String>> {
+                let table = csv_table(path);
+                assert_eq!(table[0][4..6], ["range", "analog_microvolts"]);
+                assert!(table.iter().all(|row| row.len() == table[0].len()));
+                table
+                    .into_iter()
+                    .skip(1)
+                    .filter(|row| !row[0].is_empty())
+                    .map(|row| [&row[..1], &row[2..6]].concat())
+                    .collect()
+            };
+            let direct = rows(&direct);
+            assert_eq!(direct, rows(&exported), "seed {}", shape.seed);
+            for row in &direct {
+                let code = u64::from(input_code(row[0].parse().unwrap()));
+                let microvolts = (code * 6_000_000 + 32_768) / 65_536;
+                assert_eq!(row[4], microvolts.to_string());
+            }
+        }
+    }
+}
+
+/// A sigrok session exported from inside a pause opens with the pair before it repeated, its
+/// analog input's reading with it.
+#[test]
+fn an_export_from_a_gap_opens_with_the_analog_input_before_it() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let pairs = |first: u32, at: u64| {
+        let pair = Pair {
+            voltage_code: 30_000,
+            current_code: 5,
+            low: true,
+            under_range: false,
+        };
+        Message::Pairs(Pairs::new(
+            if first > 1 { Pairs::PAUSED } else { 0 },
+            first,
+            ns(at * P),
+            vec![pair; 3],
+        ))
+    };
+    let shape = Shape {
+        seed: 1,
+        rate: 1_000,
+        first_sequence: 1,
+        dio_mask: 0b0001,
+        messages: 0,
+        end: false,
+    };
+    let messages = with_input(vec![
+        Message::Header(header(shape)),
+        pairs(1, 0),
+        pairs(4, 13),
+    ]);
+    let recording =
+        Recording::open(std::sync::Arc::new(encode(&messages)), Cache::new(1 << 20)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gap.sr");
+    let from = 10 * P as i64;
+    let cancel = AtomicBool::new(false);
+    export(&recording, &path, false, from..i64::MAX / 4, &cancel).unwrap();
+    let read =
+        |sequence| crate::stream::analog_microvolts(input_code(sequence), 6_000) as f32 / 1e6;
+    assert_eq!(sigrok_analog(&path)["AIN"], [3, 3, 3, 4, 5, 6].map(read));
 }
 
 fn write_with_file_writer(path: &Path, messages: &[Message], finish: bool) {
@@ -565,11 +836,15 @@ fn a_file_writer_publishes_again_only_once_the_view_took_the_last_snapshot() {
 
 #[test]
 fn a_file_writer_flushes_then_compacts_to_the_same_content() {
-    let shape = shapes()[13];
-    let messages = stream(shape);
+    for messages in [stream(shapes()[13]), with_input(stream(shapes()[13]))] {
+        flushes_then_compacts(&messages);
+    }
+}
+
+fn flushes_then_compacts(messages: &[Message]) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("capture.tickwave");
-    write_with_file_writer(&path, &messages, false);
+    write_with_file_writer(&path, messages, false);
     let flushed = std::fs::read(&path).unwrap();
     let mut reader = escapement_tickwave_format::reader::Reader::default();
     reader.feed(&flushed);
@@ -583,9 +858,9 @@ fn a_file_writer_flushes_then_compacts_to_the_same_content() {
     assert!(blocks > 20, "a block a message: {blocks}");
 
     std::fs::remove_file(&path).unwrap();
-    write_with_file_writer(&path, &messages, true);
+    write_with_file_writer(&path, messages, true);
     let compacted = std::fs::read(&path).unwrap();
-    let whole = encode(&messages);
+    let whole = encode(messages);
     assert_eq!(
         Footer::parse_file(&compacted).unwrap().header.content_id,
         Footer::parse_file(&whole).unwrap().header.content_id
@@ -770,13 +1045,17 @@ fn an_end_reporting_more_lost_pairs_than_a_recording_holds_is_refused_and_the_re
 
 #[test]
 fn a_recording_cut_off_anywhere_recovers_to_a_prefix() {
-    let shape = shapes()[13];
-    let messages = stream(shape);
+    for messages in [stream(shapes()[13]), with_input(stream(shapes()[13]))] {
+        recovers_to_a_prefix(&messages);
+    }
+}
+
+fn recovers_to_a_prefix(messages: &[Message]) {
     let dir = tempfile::tempdir().unwrap();
     let full = dir.path().join("full.tickwave");
-    write_with_file_writer(&full, &messages, false);
+    write_with_file_writer(&full, messages, false);
     let bytes = std::fs::read(&full).unwrap();
-    let (all, all_markers, _) = content(&encode(&messages));
+    let (all, all_markers, _) = content(&encode(messages));
     let mut recovered = 0;
     for cut in (1..=16).map(|k| bytes.len() * k / 16) {
         let path = dir.path().join(format!("cut-{cut}.tickwave"));
@@ -805,7 +1084,7 @@ fn a_recording_cut_off_anywhere_recovers_to_a_prefix() {
     assert!(recovered >= 12, "{recovered}");
     // A finished file is only compacted, to the same content.
     let finished = dir.path().join("finished.tickwave");
-    write_with_file_writer(&finished, &messages, true);
+    write_with_file_writer(&finished, messages, true);
     let before = std::fs::read(&finished).unwrap();
     compact(&finished).unwrap();
     assert_eq!(
@@ -1119,8 +1398,12 @@ fn mutate(message: &mut Message, rng: &mut Rng) {
             header.clock_hz = extreme(rng) as u32;
             header.period = extreme(rng) as u32;
             header.first_sequence = extreme(rng) as u32;
+            header.analog_full_scale_mv = rng.one_in(2).then(|| extreme(rng) as u16);
         }
         Message::Pairs(pairs) => {
+            if rng.one_in(2) {
+                pairs.analog.resize(rng.below(100) as usize, 7);
+            }
             pairs.first_sequence = extreme(rng) as u32;
             pairs.time_ns = extreme(rng);
             pairs.flags = rng.next() as u8;
@@ -1160,12 +1443,12 @@ fn mutate(message: &mut Message, rng: &mut Rng) {
 
 /// Whatever a corrupt transfer, a foreign firmware or a message left from an earlier stream hands
 /// the recorder comes back as an error, never a panic or a hang: random bytes of every kind through
-/// `stream::parse` and on into the Encoder after a capture's or a DIO stream's header, and real
+/// a `stream::Parser` and on into the Encoder after a capture's or a DIO stream's header, and real
 /// streams of both kinds with their fields, headers included, set to anything, through to the
 /// finish. Each failure names its seed, as does a case that runs too long.
 #[test]
 fn nothing_from_the_probe_panics_the_recorder() {
-    use crate::stream::{self, parse};
+    use crate::stream::{self, Parser};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     // Far past what a case takes, about 7 ms; the hang a5d9514 fixed took hours.
     const CASE_LIMIT: Duration = Duration::from_secs(5);
@@ -1213,6 +1496,7 @@ fn nothing_from_the_probe_panics_the_recorder() {
                 low: true,
                 under_range: false,
             }],
+            analog: Vec::new(),
         })
     };
     let edge_at = |at: u64| {
@@ -1320,7 +1604,10 @@ fn nothing_from_the_probe_panics_the_recorder() {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             let mut encoder = Encoder::new(Context::default());
-            let first = if seed.is_multiple_of(2) {
+            let mut parser = Parser::default();
+            let first = if seed.is_multiple_of(4) {
+                with_input(vec![Message::Header(header(shape(seed)))]).swap_remove(0)
+            } else if seed.is_multiple_of(2) {
                 Message::Header(header(shape(seed)))
             } else {
                 dio_stream(seed, 0x0f, 0).swap_remove(0)
@@ -1337,18 +1624,18 @@ fn nothing_from_the_probe_panics_the_recorder() {
                 if rng.one_in(2) {
                     match bytes.first() {
                         Some(&stream::PAIRS) if len >= 16 => {
-                            let k = ((len - 16) / 5).clamp(1, 99) as u16;
+                            let k = ((len - 16) / 7).clamp(1, 99) as u16;
                             bytes[14..16].copy_from_slice(&k.to_le_bytes());
                         }
                         Some(&stream::EDGES) if len >= 12 => {
                             let e = ((len - 12) / 5).clamp(1, 99) as u16;
                             bytes[10..12].copy_from_slice(&e.to_le_bytes());
                         }
-                        Some(&stream::HEADER) if len >= 2 => bytes[1] = 3 + rng.below(3) as u8,
+                        Some(&stream::HEADER) if len >= 2 => bytes[1] = 3 + rng.below(4) as u8,
                         _ => {}
                     }
                 }
-                if let Ok(message) = parse(&bytes) {
+                if let Ok(message) = parser.parse(&bytes) {
                     parsed += 1;
                     let _ = encoder.ingest(&message);
                     let _ = encoder.take_output();
@@ -1371,6 +1658,8 @@ fn nothing_from_the_probe_panics_the_recorder() {
             let mut rng = Rng(seed.wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1);
             let mut messages = if seed.is_multiple_of(3) {
                 dio_stream(seed, [0x0f, 0x01, 0x0a][(seed / 3) as usize % 3], 40)
+            } else if seed.is_multiple_of(2) {
+                with_input(stream(shape(seed)))
             } else {
                 stream(shape(seed))
             };
@@ -1491,6 +1780,7 @@ fn a_dio_stream_refuses_what_it_cannot_record() {
                 low: false,
                 under_range: false
             }],
+            analog: Vec::new(),
         })),
         Err(Error::DioPairs)
     ));
@@ -1713,6 +2003,12 @@ fn a_dio_recording_cut_off_before_its_first_edge_recovers_to_its_last_dio_time()
 fn a_recording_cut_inside_its_finish_recovers() {
     for k in [2, 13, 22, 33] {
         let messages = stream(shapes()[k]);
+        // Two with the analog input, whose channel is one more for the finish to write.
+        let messages = if k > 20 {
+            with_input(messages)
+        } else {
+            messages
+        };
         let mut encoder = Encoder::new(Context::default());
         let mut file = Vec::new();
         for message in &messages {
@@ -2295,6 +2591,7 @@ fn a_summary_says_what_a_recording_holds() {
     near(period.longest, 0.102);
     assert_eq!((still.pin, still.edges, still.period), (2, 0, None));
     near(still.high, 1.0);
+    assert_eq!(summary.analog, None);
     assert_eq!(summary.end, Some(EndReason::Stopped));
     assert_eq!(energy.under_range, 0.0);
 }
@@ -2374,6 +2671,42 @@ fn a_summary_says_how_much_was_read_under_range() {
     let summary = Summary::of(&recording, &AtomicBool::new(false)).unwrap();
     let under = summary.energy.unwrap().under_range;
     assert!((under - 0.25).abs() < 1e-3, "{under}");
+}
+
+#[test]
+fn a_summary_says_what_the_analog_input_read() {
+    use escapement_tickwave_view::{Cache, Recording};
+    // 1 V but for 100 samples at 2.5 V and one at 0.
+    let code = |volts: f64| (volts / 6.0 * 65_536.0).round() as u16;
+    let mut messages = with_input(a_second_of_a_node());
+    for message in &mut messages {
+        if let Message::Pairs(pairs) = message {
+            for (k, input) in pairs.analog.iter_mut().enumerate() {
+                *input = code(match pairs.first_sequence + k as u32 {
+                    701..=800 => 2.5,
+                    900 => 0.0,
+                    _ => 1.0,
+                });
+            }
+        }
+    }
+    let of = |messages: &[Message]| {
+        let recording =
+            Recording::open(std::sync::Arc::new(encode(messages)), Cache::new(1 << 20)).unwrap();
+        Summary::of(&recording, &AtomicBool::new(false)).unwrap()
+    };
+    let summary = of(&messages);
+    let input = summary.analog.unwrap();
+    for (got, want) in [
+        (input.lowest, 0.0),
+        (input.highest, 2.5),
+        (input.mean, 0.899 + 0.25),
+    ] {
+        assert!((got - want).abs() < 1e-4, "{input:?}");
+    }
+    // The rest reads as without the input.
+    let plain = of(&a_second_of_a_node());
+    assert_eq!((summary.energy, summary.pins), (plain.energy, plain.pins));
 }
 
 /// What was lost has no figures: its time is not measured, the wake-up in it is not counted, and
@@ -2467,4 +2800,80 @@ fn a_summary_refuses_a_recording_without_its_end() {
     std::fs::write(&path, &file[..file.len() / 2]).unwrap();
     let read = Summary::read(&path, &AtomicBool::new(false));
     assert!(matches!(read, Err(Error::CutOff(_))), "{read:?}");
+}
+
+/// A stream without the analog input, and the files 0.9.0, from before there was one, made of it.
+macro_rules! plain_capture {
+    ($file:literal) => {
+        include_bytes!(concat!("../../tests/fixtures/plain-capture/", $file))
+    };
+}
+
+fn plain_capture() -> Vec<Message> {
+    std::str::from_utf8(plain_capture!("stream.hex"))
+        .unwrap()
+        .lines()
+        .map(|line| crate::stream::parse(&hex::decode(line).unwrap()).unwrap())
+        .collect()
+}
+
+/// Everything a recording holds and how it is laid out is as it was, down to each channel's codes
+/// and blocks. Only the version that wrote it is this one's.
+#[test]
+fn a_capture_without_the_input_records_as_it_did_before() {
+    let before = decode(plain_capture!("recorded.tickwave"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recorded.tickwave");
+    let mut writer =
+        crate::record::Writer::create(&path, crate::record::Format::Tickwave, Context::default())
+            .unwrap();
+    for message in plain_capture() {
+        writer.send(message).unwrap();
+    }
+    writer.finish().unwrap();
+    let mut now = decode(&std::fs::read(&path).unwrap());
+    let version = &mut now.header.sources[0].converter;
+    assert_eq!(
+        version.as_deref(),
+        Some(concat!(
+            "escapement-verge-probe ",
+            env!("CARGO_PKG_VERSION")
+        ))
+    );
+    version.clone_from(&before.header.sources[0].converter);
+    let text = |header| serde_json::to_string(header).unwrap();
+    assert_eq!(text(&now.header), text(&before.header));
+    assert_eq!(now.codes, before.codes);
+    assert_eq!(now.edges, before.edges);
+    assert_eq!(now.gaps, before.gaps);
+    assert_eq!(now.breaks, before.breaks);
+    assert_eq!(now.blocks, before.blocks);
+    assert_eq!(now.annotations, before.annotations);
+}
+
+/// A recording from before the input reads as it did: its header, its figures, and an export the
+/// same to the byte.
+#[test]
+fn a_recording_from_before_the_input_reads_as_it_did() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let file = plain_capture!("recorded.tickwave").to_vec();
+    let recording = Recording::open(std::sync::Arc::new(file), Cache::new(1 << 20)).unwrap();
+    let Message::Header(header) = &plain_capture()[0] else {
+        panic!("a header first");
+    };
+    assert_eq!(
+        header_from(&recording.sources()[0].extra).as_ref(),
+        Some(header)
+    );
+    let cancel = AtomicBool::new(false);
+    let summary = Summary::of(&recording, &cancel).unwrap();
+    assert_eq!(summary.analog, None);
+    assert_eq!(summary.energy.unwrap().samples, 638);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exported.csv");
+    export(&recording, &path, true, 0..i64::MAX, &cancel).unwrap();
+    assert!(
+        std::fs::read(&path).unwrap() == plain_capture!("exported.csv"),
+        "the export changed"
+    );
 }

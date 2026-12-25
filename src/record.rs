@@ -3,7 +3,7 @@
 
 mod markers;
 mod writer;
-use crate::stream::{CurrentRange, DioLost, Edge, Header, Markers, Sample};
+use crate::stream::{CurrentRange, DioLost, Edge, Header, Markers, Sample, analog_microvolts};
 pub use markers::label as marker_label;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -223,6 +223,7 @@ impl Sink {
                 dio: Dio::default(),
                 markers: None,
                 start_ns: 0,
+                analog_full_scale_mv: None,
             }))
         } else {
             Sink::Sigrok(Box::new(Sigrok::new(file)?))
@@ -298,13 +299,14 @@ impl Sink {
     /// The stream began at `rate` pairs a second, reporting the edges of `pins`, at `levels`. Its
     /// times count from 0.
     pub fn begin(&mut self, rate: u32, pins: u8, levels: u8) -> Result<()> {
-        self.begin_mode(rate, pins, levels, 0, false)
+        self.begin_mode(rate, pins, levels, 0, false, None)
     }
 
     /// The stream `header` opens began. A CSV's times count from `start_ns`, in the capture's
     /// time: [`Header::start_ns`] for a recording of the stream as it comes. A sigrok session's
     /// count from its first sample. Intervals of unknown levels are marked: a DIO_GAP channel,
-    /// dio_gap in CSV.
+    /// dio_gap in CSV. A stream with the analog input gets it as a channel, AIN, or a column,
+    /// analog_microvolts, which [`Sink::samples_with_analog`] fills.
     pub fn begin_stream(&mut self, header: &Header, start_ns: u64) -> Result<()> {
         self.begin_mode(
             header.whole_rate(),
@@ -312,6 +314,7 @@ impl Sink {
             header.dio_levels,
             start_ns,
             true,
+            header.analog_full_scale_mv,
         )
     }
 
@@ -322,6 +325,7 @@ impl Sink {
         levels: u8,
         start_ns: u64,
         gaps: bool,
+        analog_full_scale_mv: Option<u16>,
     ) -> Result<()> {
         let dio = Dio {
             pins,
@@ -336,15 +340,20 @@ impl Sink {
                 if pins != 0 && gaps {
                     columns.push_str(",dio_gap");
                 }
+                if analog_full_scale_mv.is_some() {
+                    columns.insert_str(0, ",analog_microvolts");
+                }
                 csv.row(format_args!(
                     "sequence,time_ns,millivolts,nanoamps,range{columns}"
                 ))?;
                 csv.dio = dio;
                 csv.start_ns = start_ns;
+                csv.analog_full_scale_mv = analog_full_scale_mv;
             }
             Sink::Sigrok(sigrok) => {
                 sigrok.rate = rate;
                 sigrok.dio = dio;
+                sigrok.analog_full_scale_mv = analog_full_scale_mv;
             }
         }
         Ok(())
@@ -394,10 +403,19 @@ impl Sink {
 
     /// Starts a missing analog interval without treating its placeholder as a measurement.
     pub fn gap_sample(&mut self, sample: Sample) -> Result<()> {
+        self.gap_sample_with_analog(sample, None)
+    }
+
+    /// [`Sink::gap_sample`] with the analog input's code, which a sigrok session repeats too.
+    pub(crate) fn gap_sample_with_analog(
+        &mut self,
+        sample: Sample,
+        analog: Option<u16>,
+    ) -> Result<()> {
         match self {
             Sink::Sigrok(sigrok) => {
-                sigrok.put(&sample, true, sample.time_ns)?;
-                sigrok.last = Some(sample);
+                sigrok.put(&sample, analog, true, sample.time_ns)?;
+                sigrok.last = Some((sample, analog));
                 sigrok.advanced = 1;
             }
             Sink::Csv(csv) => {
@@ -413,16 +431,19 @@ impl Sink {
 
     /// Converted pairs, in sequence order. A gap in their times is written as a gap.
     pub fn samples(&mut self, samples: &[Sample]) -> Result<()> {
-        match self {
-            Sink::Csv(csv) => {
-                for sample in samples {
-                    csv.sample(sample)?;
-                }
-            }
-            Sink::Sigrok(sigrok) => {
-                for sample in samples {
-                    sigrok.push(sample)?;
-                }
+        self.samples_with_analog(samples, &[])
+    }
+
+    /// [`Sink::samples`] with the analog input's raw code for each, as
+    /// [`crate::stream::Converter::take_samples_with_analog`] gives them. A sample without one has
+    /// an empty field in CSV and reads 0 V in a sigrok session. A stream without the input takes
+    /// none.
+    pub fn samples_with_analog(&mut self, samples: &[Sample], codes: &[u16]) -> Result<()> {
+        for (index, sample) in samples.iter().enumerate() {
+            let analog = codes.get(index).copied();
+            match self {
+                Sink::Csv(csv) => csv.sample(sample, analog)?,
+                Sink::Sigrok(sigrok) => sigrok.push(sample, analog)?,
             }
         }
         Ok(())
@@ -452,7 +473,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
 }
 
 /// One line per pair, and one per edge between them, in time order: an edge's line has no
-/// sequence, millivolts, nanoamps or range, and gives the levels after it.
+/// sequence, millivolts, nanoamps, range or analog input, and gives the levels after it.
 pub struct Csv {
     file: BufWriter<File>,
     path: PathBuf,
@@ -460,6 +481,8 @@ pub struct Csv {
     markers: Option<markers::CsvMarkers>,
     /// Where the recording starts, in the capture's time, which the times written count from.
     start_ns: u64,
+    /// The stream has the analog input, and so the file its column.
+    analog_full_scale_mv: Option<u16>,
 }
 
 impl Csv {
@@ -470,7 +493,19 @@ impl Csv {
         writeln!(self.file, "{row}")?;
         Ok(())
     }
-    fn fields(&self) -> String {
+    /// What follows the range: the analog input's field where the stream has it, empty without a
+    /// code, then the pins' levels.
+    fn fields(&self, code: Option<u16>) -> String {
+        let levels = self.levels();
+        match (self.analog_full_scale_mv, code) {
+            (None, _) => levels,
+            (Some(_), None) => format!(",{levels}"),
+            (Some(full_scale_mv), Some(code)) => {
+                format!(",{}{levels}", analog_microvolts(code, full_scale_mv))
+            }
+        }
+    }
+    fn levels(&self) -> String {
         if self.dio.pins == 0 {
             return String::new();
         }
@@ -488,7 +523,7 @@ impl Csv {
         if let Some(levels) = edge.levels {
             self.dio.levels = levels;
         }
-        let fields = self.fields();
+        let fields = self.fields(None);
         self.row(format_args!(",{},,,{fields}", self.time(edge.time_ns)))?;
         Ok(())
     }
@@ -499,9 +534,9 @@ impl Csv {
         }
         Ok(())
     }
-    fn sample(&mut self, sample: &Sample) -> Result<()> {
+    fn sample(&mut self, sample: &Sample, analog: Option<u16>) -> Result<()> {
         self.before(sample.time_ns)?;
-        let fields = self.fields();
+        let fields = self.fields(analog);
         let range = match sample.range {
             CurrentRange::Low => "low",
             CurrentRange::High if sample.under_range => "under",
@@ -533,17 +568,22 @@ impl Csv {
 }
 
 /// A sigrok session file (srzip, format 2), as libsigrok's own srzip output writes it: the
-/// voltage in V and the current in mA as analog channels; a logic channel GAP that is high where
-/// the probe measured nothing, across which the last pair is repeated; a logic channel for each
+/// voltage in V, the current in mA and, where the stream has it, the analog input in V as analog
+/// channels; a logic channel GAP that is high where the probe measured nothing, across which the
+/// last pair is repeated; a logic channel for each
 /// DIO pin reported, its level at each sample, with a pulse between two samples stretched to one;
 /// and last, UNDER, high where the pair was read on the high range too near its floor to trust.
 pub struct Sigrok {
     zip: ZipWriter<BufWriter<File>>,
     rate: u32,
     dio: Dio,
-    last: Option<Sample>,
+    /// The last pair, with its analog input's code.
+    last: Option<(Sample, Option<u16>)>,
     volts: Vec<f32>,
     milliamps: Vec<f32>,
+    /// The stream has the analog input, and so the session its channel.
+    analog_full_scale_mv: Option<u16>,
+    analog: Vec<f32>,
     logic: Vec<u8>,
     chunks: u32,
     advanced: u64,
@@ -567,6 +607,8 @@ impl Sigrok {
             last: None,
             volts: Vec::new(),
             milliamps: Vec::new(),
+            analog_full_scale_mv: None,
+            analog: Vec::new(),
             logic: Vec::new(),
             chunks: 0,
             advanced: 0,
@@ -576,11 +618,15 @@ impl Sigrok {
     }
 
     /// `sample` at `time_ns`: itself, or the last pair repeated across a gap.
-    fn put(&mut self, sample: &Sample, gap: bool, time_ns: u64) -> Result<()> {
+    fn put(&mut self, sample: &Sample, analog: Option<u16>, gap: bool, time_ns: u64) -> Result<()> {
         let first = self.origin.is_none();
         self.origin.get_or_insert(time_ns);
         self.volts.push(sample.millivolts as f32 / 1e3);
         self.milliamps.push(sample.nanoamps as f32 / 1e6);
+        if let Some(full_scale_mv) = self.analog_full_scale_mv {
+            let microvolts = analog.map_or(0, |code| analog_microvolts(code, full_scale_mv));
+            self.analog.push(microvolts as f32 / 1e6);
+        }
         // GAP is bit 0, then the pins in order.
         let (levels, unknown) = self.dio.at(time_ns);
         // The first sample has no sample before it in the file, so it reads the pins at its own
@@ -608,22 +654,22 @@ impl Sigrok {
     }
 
     fn before(&mut self, time_ns: u64) -> Result<()> {
-        if let Some(last) = self.last {
+        if let Some((last, analog)) = self.last {
             let rate = u128::from(self.rate.max(1));
             let elapsed = u128::from(time_ns.saturating_sub(last.time_ns));
             let periods = (elapsed * rate + 500_000_000) / 1_000_000_000;
             for period in u128::from(self.advanced.max(1))..periods {
                 let at = last.time_ns + (period * 1_000_000_000 / rate) as u64;
-                self.put(&last, true, at)?;
+                self.put(&last, analog, true, at)?;
             }
             self.advanced = self.advanced.max(periods as u64);
         }
         Ok(())
     }
-    fn push(&mut self, sample: &Sample) -> Result<()> {
+    fn push(&mut self, sample: &Sample, analog: Option<u16>) -> Result<()> {
         self.before(sample.time_ns)?;
-        self.put(sample, false, sample.time_ns)?;
-        self.last = Some(*sample);
+        self.put(sample, analog, false, sample.time_ns)?;
+        self.last = Some((*sample, analog));
         self.advanced = 1;
         Ok(())
     }
@@ -638,7 +684,9 @@ impl Sigrok {
         self.zip.write_all(&self.logic)?;
         // Analog channels number on from the logic ones, as libsigrok numbers them.
         let logic = self.logic_channels();
-        for (index, values) in [(logic + 1, &self.volts), (logic + 2, &self.milliamps)] {
+        let input = self.analog_full_scale_mv.map(|_| &self.analog);
+        let channels = [&self.volts, &self.milliamps].into_iter().chain(input);
+        for (index, values) in (logic + 1..).zip(channels) {
             self.zip
                 .start_file(format!("analog-1-{index}-{chunk}"), options())?;
             let bytes: Vec<u8> = values
@@ -649,6 +697,7 @@ impl Sigrok {
         }
         self.volts.clear();
         self.milliamps.clear();
+        self.analog.clear();
         self.logic.clear();
         Ok(())
     }
@@ -662,10 +711,13 @@ impl Sigrok {
         self.flush()?;
         // libsigrok reads the keys in order: the totals make the channels the names then rename.
         let logic = self.logic_channels();
+        let input = self.analog_full_scale_mv.map(|_| "AIN");
+        let analog = ["V", "mA"].into_iter().chain(input);
         let mut metadata = format!(
             "[global]\nsigrok version=0.5.2\n\n[device 1]\ncapturefile=logic-1\ntotal probes={logic}\n\
-             samplerate={}\ntotal analog=2\n",
-            samplerate(self.rate)
+             samplerate={}\ntotal analog={}\n",
+            samplerate(self.rate),
+            analog.clone().count()
         );
         let names = std::iter::once("GAP".to_owned())
             .chain(self.dio.names().map(|pin| format!("DIO{pin}")))
@@ -674,7 +726,7 @@ impl Sigrok {
         for (index, name) in names.enumerate() {
             metadata.push_str(&format!("probe{}={name}\n", index + 1));
         }
-        for (index, name) in [(logic + 1, "V"), (logic + 2, "mA")] {
+        for (index, name) in (logic + 1..).zip(analog) {
             metadata.push_str(&format!("analog{index}={name}\n"));
         }
         metadata.push_str("unitsize=1\n");

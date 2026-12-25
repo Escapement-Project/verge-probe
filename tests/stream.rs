@@ -2,7 +2,9 @@
 //! (`tools/energy_vectors.json`, copied to `tests/fixtures`): samples and whole-range digests of each
 //! pair's conversion, and pair sequences with pauses and the totals they give.
 
-use escapement_verge_probe::stream::{self, Converter, Message, Pair, Pairs};
+mod common;
+
+use escapement_verge_probe::stream::{self, Converter, Message, Pair, Pairs, Parser, Sample};
 use serde_json::Value;
 
 fn vectors() -> Value {
@@ -662,4 +664,163 @@ fn a_hold_keeps_the_pair_before_and_a_gap_forgets_it() {
     ));
     let samples = convert.take_samples();
     assert_eq!(samples[1].nanoamps, stream::target_nanoamps(next, mv));
+}
+
+/// A header of format 6 says that its stream's pairs carry the analog input, so the parser reads
+/// them as long as it says, and those of a stream without it as before.
+#[test]
+fn a_header_says_whether_its_pairs_carry_the_analog_input() {
+    let mut parser = Parser::default();
+    let plain = parser.parse(&common::header(0b1001, 0b0001)).unwrap();
+    assert_eq!(
+        parser.parse(&common::pairs(1, 99)),
+        stream::parse(&common::pairs(1, 99))
+    );
+    let analog = parser
+        .parse(&common::analog_header(0b1001, 0b0001))
+        .unwrap();
+    let (Message::Header(plain), Message::Header(mut analog)) = (plain, analog) else {
+        panic!("headers");
+    };
+    assert_eq!(plain.analog_full_scale_mv, None);
+    assert_eq!(analog.analog_full_scale_mv.take(), Some(6000));
+    assert_eq!(analog, plain, "the rest reads as in format 4");
+
+    let Message::Pairs(read) = parser.parse(&common::analog_pairs(3, 70)).unwrap() else {
+        panic!("pairs");
+    };
+    let Message::Pairs(as_before) = stream::parse(&common::pairs(3, 70)).unwrap() else {
+        panic!("pairs");
+    };
+    let codes: Vec<u16> = (3..73).map(|sequence| sequence * 100).collect();
+    assert_eq!(read, as_before.with_analog(codes));
+    // The next stream's header ends it.
+    parser.parse(&common::header(0, 0)).unwrap();
+    let Message::Pairs(read) = parser.parse(&common::pairs(1, 99)).unwrap() else {
+        panic!("pairs");
+    };
+    assert_eq!((read.pairs.len(), read.analog.len()), (99, 0));
+}
+
+/// A message cut short is refused, at every length, and the next one still reads: a message of 70
+/// samples cut to what 70 pairs take is the one that could pass for a stream without the input.
+#[test]
+fn a_cut_message_with_the_analog_input_is_refused() {
+    let mut parser = Parser::default();
+    let header = common::analog_header(0, 0);
+    for cut in 2..header.len() {
+        assert_eq!(
+            parser.parse(&header[..cut]),
+            Err(stream::StreamError::Short(cut))
+        );
+    }
+    parser.parse(&header).unwrap();
+    let message = common::analog_pairs(1, 70);
+    assert_eq!(message.len(), 506);
+    for cut in 1..message.len() {
+        assert_eq!(
+            parser.parse(&message[..cut]),
+            Err(stream::StreamError::Short(cut))
+        );
+    }
+    assert!(parser.parse(&message).is_ok());
+    // A header that came cut still says what its pairs are.
+    let mut parser = Parser::default();
+    parser.parse(&header[..50]).unwrap_err();
+    assert!(parser.parse(&message[..16 + 5 * 70]).is_err());
+}
+
+/// What reads one message knows no header, so it refuses the one whose pairs it would misread.
+#[test]
+fn parsing_a_lone_message_refuses_the_analog_header() {
+    assert_eq!(
+        stream::parse(&common::analog_header(0, 0)),
+        Err(stream::StreamError::Format(6))
+    );
+    for format in [3, 5, 7] {
+        let mut header = common::analog_header(0, 0);
+        header[1] = format;
+        let read = Parser::default().parse(&header);
+        assert!(!matches!(read, Ok(Message::Header(_))), "{read:?}");
+    }
+}
+
+/// A pair at a range switch waits for the next one's current, so its sample comes later than those
+/// of the message it was in, and takes its own code with it.
+#[test]
+fn a_waiting_pair_keeps_its_analog_code() {
+    let mut parser = Parser::default();
+    let Message::Header(header) = parser.parse(&common::analog_header(0, 0)).unwrap() else {
+        panic!("a header");
+    };
+    let mut converter = Converter::new(&header);
+    let mut send = |first: u32, lows: &[bool]| {
+        let mut message = common::analog_pairs(first, lows.len() as u16);
+        for (sample, low) in message[16..].chunks_mut(7).zip(lows) {
+            sample[4] = u8::from(*low);
+        }
+        let Message::Pairs(pairs) = parser.parse(&message).unwrap() else {
+            panic!("pairs");
+        };
+        converter.add_message(&pairs);
+        converter.take_samples_with_analog()
+    };
+    let check = |(samples, codes): (Vec<Sample>, Vec<u16>), sequences: Vec<u32>| {
+        let got: Vec<u32> = samples.iter().map(|s| s.sequence).collect();
+        assert_eq!(got, sequences);
+        let own: Vec<u16> = got.iter().map(|&s| s as u16 * 100).collect();
+        assert_eq!(codes, own);
+    };
+    check(send(1, &[true, true, false]), vec![1, 2]);
+    check(send(4, &[false, false]), vec![3, 4, 5]);
+}
+
+#[test]
+fn taking_samples_alone_leaves_no_codes_behind() {
+    let mut parser = Parser::default();
+    let Message::Header(header) = parser.parse(&common::analog_header(0, 0)).unwrap() else {
+        panic!("a header");
+    };
+    let mut converter = Converter::new(&header);
+    let mut add = |first| {
+        let Message::Pairs(pairs) = parser.parse(&common::analog_pairs(first, 5)).unwrap() else {
+            panic!("pairs");
+        };
+        pairs
+    };
+    let (one, two, three) = (add(1), add(6), add(11));
+    converter.add_message(&one);
+    assert_eq!(converter.take_samples().len(), 5);
+    converter.add_message(&two);
+    assert_eq!(converter.drain_samples().count(), 5);
+    converter.add_message(&three);
+    let (samples, codes) = converter.take_samples_with_analog();
+    assert_eq!(
+        (samples.len(), codes),
+        (5, vec![1100, 1200, 1300, 1400, 1500])
+    );
+}
+
+#[test]
+fn analog_codes_read_in_microvolts_at_the_pin() {
+    for (code, microvolts) in [(0, 0), (1, 92), (32_768, 3_000_000), (65_535, 5_999_908)] {
+        assert_eq!(stream::analog_microvolts(code, 6000), microvolts);
+    }
+    assert_eq!(stream::analog_microvolts(u16::MAX, u16::MAX), 65_534_000);
+}
+
+/// Messages serialised before there was an analog input read as ones without it.
+#[test]
+fn messages_serialised_before_the_analog_input_still_read() {
+    for message in [common::header(0, 0), common::pairs(1, 2)] {
+        let message = stream::parse(&message).unwrap();
+        let mut value = serde_json::to_value(&message).unwrap();
+        let now: Message = serde_json::from_value(value.clone()).unwrap();
+        let fields = value.as_object_mut().unwrap().values_mut().next().unwrap();
+        let removed = ["analog", "analog_full_scale_mv"]
+            .into_iter()
+            .filter(|name| fields.as_object_mut().unwrap().remove(*name).is_some());
+        assert_eq!(removed.count(), 1);
+        assert_eq!(serde_json::from_value::<Message>(value).unwrap(), now);
+    }
 }

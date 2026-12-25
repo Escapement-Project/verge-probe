@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::protocol::{
-    self, BUS_REPLY_HEADER, CAP_CAPTURE_ID, CAP_DIO, CAP_DIO_STREAM, CAP_ENERGY_ACCUMULATOR,
-    CAP_ENERGY_CAPTURE, CAP_I2C, CAP_JTAG_CODEGEN, CAP_MARKS, CAP_SPI, CAP_SWD_CODEGEN,
-    CAP_TARGET_POWER, CAP_TARGET_SENSE, CODE_LAB_COMMAND, DIO_COMMAND, ENERGY_COMMAND, I2C_COMMAND,
-    I2C_MAX_CLOCK_HZ, I2C_MIN_CLOCK_HZ, I2C_REQUEST_HEADER, INFO_COMMAND, JTAG_CODEGEN_COMMAND,
-    JTAG_LOG_COMMAND, JTAG_PACING_COMMAND, LARGEST_PACKET, MARK_COMMAND, SAMPLE_COMMAND,
-    SAMPLE_FILL_MAX, SPI_COMMAND, SPI_MAX_CLOCK_HZ, SPI_MIN_CLOCK_HZ, SPI_REQUEST_HEADER,
-    SWD_CODEGEN_COMMAND, TARGET_POWER_COMMAND, TARGET_SENSE_COMMAND,
+    self, BUS_REPLY_HEADER, CAP_ANALOG_INPUT, CAP_CAPTURE_ID, CAP_DIO, CAP_DIO_STREAM,
+    CAP_ENERGY_ACCUMULATOR, CAP_ENERGY_CAPTURE, CAP_I2C, CAP_JTAG_CODEGEN, CAP_MARKS, CAP_SPI,
+    CAP_SWD_CODEGEN, CAP_TARGET_POWER, CAP_TARGET_SENSE, CODE_LAB_COMMAND, DIO_COMMAND,
+    ENERGY_COMMAND, I2C_COMMAND, I2C_MAX_CLOCK_HZ, I2C_MIN_CLOCK_HZ, I2C_REQUEST_HEADER,
+    INFO_COMMAND, JTAG_CODEGEN_COMMAND, JTAG_LOG_COMMAND, JTAG_PACING_COMMAND, LARGEST_PACKET,
+    MARK_COMMAND, SAMPLE_COMMAND, SAMPLE_FILL_MAX, SPI_COMMAND, SPI_MAX_CLOCK_HZ, SPI_MIN_CLOCK_HZ,
+    SPI_REQUEST_HEADER, SWD_CODEGEN_COMMAND, TARGET_POWER_COMMAND, TARGET_SENSE_COMMAND,
 };
 pub use crate::protocol::{BoardKind, DioState, EnergyRanges, VendorStatus, VergeInfo};
 
@@ -1068,6 +1068,15 @@ impl<'a, T: VergeTransport + ?Sized> VergeControl<'a, T> {
             };
         }
         parse_energy_status(&self.send(ENERGY_COMMAND, &[14, ranges.wire()])?)
+    }
+
+    /// Sets whether the next capture reads the analog input with each pair (`0x90` mode 16), as
+    /// [`Self::set_energy_ranges`] sets its ranges: the next start that runs takes the setting, and
+    /// the ones after leave the input out again. On firmware without the input it fails before
+    /// anything is sent.
+    pub fn set_analog_input(&mut self, on: bool) -> Result<(), CommandError<EnergyError>> {
+        self.require_capability(CAP_ANALOG_INPUT, protocol::NO_ANALOG_INPUT)?;
+        parse_energy_status(&self.send(ENERGY_COMMAND, &[16, u8::from(on)])?)
     }
 
     /// Starts voltage/current capture at the requested pair rate.
@@ -2600,6 +2609,40 @@ mod tests {
                 .unwrap();
             assert_eq!(new.0.last().unwrap(), &vec![ENERGY_COMMAND, 14, wire]);
         }
+    }
+
+    /// The analog input is asked for only where the firmware says it has it.
+    #[test]
+    fn the_analog_input_asks_only_firmware_that_has_it() {
+        let transport = |extended| FakeTransport {
+            replies: [
+                info_reply(6, 0, 1, 0, extended),
+                vec![0, 0],
+                vec![0, 0],
+                vec![0, 5],
+            ]
+            .into(),
+            commands: Vec::new(),
+        };
+        // Every extended bit but the input's own.
+        let mut old = transport(!(1 << 11));
+        assert!(matches!(
+            VergeControl::new(&mut old).set_analog_input(true),
+            Err(CommandError::Unsupported(what)) if what.contains("update the firmware")
+        ));
+        assert_eq!(old.commands, [(INFO_COMMAND, vec![])]);
+        let mut new = transport(1 << 11);
+        let mut verge = VergeControl::new(&mut new);
+        verge.set_analog_input(true).unwrap();
+        verge.set_analog_input(false).unwrap();
+        assert!(matches!(
+            verge.set_analog_input(true),
+            Err(CommandError::Firmware(EnergyError::BadArgument))
+        ));
+        assert_eq!(
+            new.commands[1..3],
+            [(ENERGY_COMMAND, vec![16, 1]), (ENERGY_COMMAND, vec![16, 0])]
+        );
     }
 
     #[test]

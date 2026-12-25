@@ -1,12 +1,14 @@
 //! Verge Aux on a simulated Pro: the supply and energy commands beside CMSIS-DAP, and the energy
 //! stream through every way it ends.
 
+mod common;
+
 use std::time::Duration;
 
-use escapement_verge_probe::dap::{DapLink, Ours};
+use escapement_verge_probe::dap::{DapLink, LinkError, Ours};
 use escapement_verge_probe::sim::SimBus;
 use escapement_verge_probe::stream::{EndReason, Message};
-use escapement_verge_probe::verge_aux::Aux;
+use escapement_verge_probe::verge_aux::{Aux, AuxLink};
 use escapement_verge_probe::{
     Bus, CommandError, DapTransport, EnergyTotal, Marked, VergeControl, detect,
 };
@@ -555,4 +557,55 @@ fn firmware_without_markers_is_told_apart() {
         control.mark(1, b"x"),
         Err(CommandError::Unsupported(_))
     ));
+}
+
+/// A link that answers every request but the opening's with a stream's messages, then the reply.
+struct Flood {
+    waiting: std::collections::VecDeque<Vec<u8>>,
+    flood: Vec<Vec<u8>>,
+}
+
+impl AuxLink for Flood {
+    fn write(&mut self, request: &[u8]) -> Result<(), LinkError> {
+        if request != [0x90, 7] {
+            self.waiting.extend(self.flood.drain(..));
+        }
+        self.waiting.push_back(vec![request[0], 0, 0]);
+        Ok(())
+    }
+
+    fn read(&mut self, _: Duration) -> Result<Vec<u8>, LinkError> {
+        self.waiting.pop_front().ok_or(LinkError::Timeout)
+    }
+}
+
+/// The oldest messages go when nobody reads them, and the first to go is the header: the pairs
+/// kept still read as the header said, with the analog input or without it.
+#[test]
+fn a_dropped_header_still_says_what_the_pairs_after_it_are() {
+    for analog in [true, false] {
+        let (header, pairs) = if analog {
+            (common::analog_header(0, 0), common::analog_pairs(1, 70))
+        } else {
+            (common::header(0, 0), common::pairs(1, 70))
+        };
+        let flood = std::iter::once(header).chain(vec![pairs; 1030]).collect();
+        let mut aux = Aux::open(Flood {
+            waiting: Default::default(),
+            flood,
+        })
+        .unwrap();
+        aux.exchange(&[0x90, 12]).unwrap();
+        assert_eq!(aux.dropped(), 7);
+        let mut read = 0;
+        while let Some(message) = aux.message(Duration::ZERO).unwrap() {
+            let Message::Pairs(pairs) = message else {
+                panic!("{message:?}");
+            };
+            assert_eq!(pairs.pairs.len(), 70);
+            assert_eq!(pairs.analog.len(), if analog { 70 } else { 0 });
+            read += 1;
+        }
+        assert_eq!(read, 1024);
+    }
 }

@@ -29,6 +29,14 @@ pub fn header(pins: u8, levels: u8) -> Vec<u8> {
     header
 }
 
+/// The same header from a capture that reads the analog input, 6.000 V full scale.
+pub fn analog_header(pins: u8, levels: u8) -> Vec<u8> {
+    let mut header = header(pins, levels);
+    header[1] = 6;
+    header.extend_from_slice(&6000u16.to_le_bytes());
+    header
+}
+
 pub fn pairs(first_sequence: u32, count: u16) -> Vec<u8> {
     let mut message = vec![0xA0, 0];
     message.extend_from_slice(&first_sequence.to_le_bytes());
@@ -36,6 +44,18 @@ pub fn pairs(first_sequence: u32, count: u16) -> Vec<u8> {
     message.extend_from_slice(&count.to_le_bytes());
     for _ in 0..count {
         message.extend_from_slice(&[0x00, 0x80, 0x10, 0x00, 1]);
+    }
+    message
+}
+
+/// [`pairs`] with the analog input's code beside each: 100 times the pair's sequence number.
+pub fn analog_pairs(first_sequence: u32, count: u16) -> Vec<u8> {
+    let plain = pairs(first_sequence, count);
+    let (head, samples) = plain.split_at(16);
+    let mut message = head.to_vec();
+    for (sample, sequence) in samples.chunks(5).zip(first_sequence..) {
+        message.extend_from_slice(sample);
+        message.extend_from_slice(&(sequence as u16 * 100).to_le_bytes());
     }
     message
 }

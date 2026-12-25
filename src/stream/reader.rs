@@ -3,8 +3,11 @@
 
 use std::time::{Duration, SystemTime};
 
+use crate::protocol::NO_ANALOG_INPUT;
 use crate::record::Context;
-use crate::stream::{Converter, DioHeader, End, Header, Message, Total, millivolts, skipped};
+use crate::stream::{
+    AnalogInput, Converter, DioHeader, End, Header, Message, Total, millivolts, skipped,
+};
 use crate::verge_aux::{Aux, AuxError, AuxLink};
 use crate::{
     BoardKind, CaptureId, CommandError, EnergyCaptureSample, EnergyCaptureStart, EnergyError,
@@ -30,11 +33,14 @@ pub struct EnergyStream {
     pub dio: u8,
     /// Whether to follow a capture that runs already rather than start a new one.
     pub join: bool,
+    /// Whether a capture the start begins reads the analog input with each pair. One that runs
+    /// already keeps what it has, which its header says ([`Header::analog_full_scale_mv`]).
+    pub analog: bool,
 }
 
 impl EnergyStream {
-    /// A stream at `rate` pairs a second, switching ranges automatically, with no DIO pins, that
-    /// follows a capture already running.
+    /// A stream at `rate` pairs a second, switching ranges automatically, with no DIO pins and
+    /// without the analog input, that follows a capture already running.
     #[must_use]
     pub fn new(rate: u32) -> Self {
         Self {
@@ -42,6 +48,7 @@ impl EnergyStream {
             ranges: EnergyRanges::Auto,
             dio: 0,
             join: true,
+            analog: false,
         }
     }
 
@@ -64,6 +71,14 @@ impl EnergyStream {
     #[must_use]
     pub fn join(mut self, join: bool) -> Self {
         self.join = join;
+        self
+    }
+
+    /// Whether a capture the start begins reads the analog input with each pair, which needs
+    /// firmware that has it ([`VergeInfo::supports_analog_input`]).
+    #[must_use]
+    pub fn analog(mut self, analog: bool) -> Self {
+        self.analog = analog;
         self
     }
 }
@@ -109,6 +124,56 @@ pub struct Counts {
     pub marker_losses: u64,
     /// The stream's end, once it has come.
     pub end: Option<End>,
+    codes: Option<Codes>,
+}
+
+impl Counts {
+    /// What the analog input has read, once a pair with it has come. `None` in a stream without
+    /// the input.
+    #[must_use]
+    pub fn analog(&self) -> Option<AnalogInput> {
+        self.codes.map(|codes| codes.input())
+    }
+}
+
+/// The analog input's raw codes in a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Codes {
+    full_scale_mv: u16,
+    lowest: u16,
+    highest: u16,
+    sum: u64,
+    count: u64,
+}
+
+impl Codes {
+    fn new(full_scale_mv: u16) -> Self {
+        Self {
+            full_scale_mv,
+            lowest: u16::MAX,
+            highest: 0,
+            sum: 0,
+            count: 0,
+        }
+    }
+
+    fn add(&mut self, codes: &[u16]) {
+        for &code in codes {
+            self.lowest = self.lowest.min(code);
+            self.highest = self.highest.max(code);
+            self.sum += u64::from(code);
+        }
+        self.count += codes.len() as u64;
+    }
+
+    fn input(&self) -> AnalogInput {
+        let volts = |code: f64| code * f64::from(self.full_scale_mv) / 65_536e3;
+        AnalogInput {
+            lowest: volts(f64::from(self.lowest)),
+            highest: volts(f64::from(self.highest)),
+            mean: volts(self.sum as f64 / self.count as f64),
+        }
+    }
 }
 
 /// Why a stream could not be started, read or ended.
@@ -125,6 +190,8 @@ pub enum ReaderError {
     Status(#[source] CommandError<EnergyError>),
     #[error("setting the current ranges")]
     Ranges(#[source] CommandError<EnergyError>),
+    #[error("asking for the analog input")]
+    Analog(#[source] CommandError<EnergyError>),
     #[error("starting the stream")]
     Start(#[source] CommandError<EnergyError>),
     #[error("following the running capture")]
@@ -215,12 +282,18 @@ impl<L: AuxLink> Reader<L> {
     }
 
     /// Starts an energy stream: follows a capture that runs, where `stream.join` allows, or starts
-    /// one. A capture that failed counts as none running.
+    /// one. A capture that failed counts as none running. Asking for the analog input of firmware
+    /// without it fails before anything changes.
     pub fn start_energy(&mut self, stream: &EnergyStream) -> Result<Began, ReaderError> {
         if self.live.is_some() {
             return Err(ReaderError::Busy);
         }
         let info = self.read_info()?;
+        if stream.analog && !info.supports_analog_input() {
+            return Err(ReaderError::Analog(CommandError::Unsupported(
+                NO_ANALOG_INPUT,
+            )));
+        }
         let mut control = VergeControl::new(&mut self.aux);
         let running = match control.latest_energy_sample() {
             Ok(EnergyCaptureSample::Stopped) => None,
@@ -242,6 +315,11 @@ impl<L: AuxLink> Reader<L> {
         control
             .set_energy_ranges(stream.ranges)
             .map_err(ReaderError::Ranges)?;
+        if stream.analog {
+            control
+                .set_analog_input(true)
+                .map_err(ReaderError::Analog)?;
+        }
         let start = control
             .start_energy_stream_identified(stream.rate, stream.dio)
             .map_err(ReaderError::Start)?;
@@ -395,6 +473,14 @@ impl<L: AuxLink> Reader<L> {
                         let peak = pairs.pairs.iter().map(|pair| pair.voltage_code).max();
                         let peak = millivolts(peak.unwrap_or(0), header.full_scale_mv);
                         counts.peak_millivolts = counts.peak_millivolts.max(peak);
+                        if let Some(full_scale_mv) = header.analog_full_scale_mv
+                            && !pairs.analog.is_empty()
+                        {
+                            counts
+                                .codes
+                                .get_or_insert(Codes::new(full_scale_mv))
+                                .add(&pairs.analog);
+                        }
                     }
                     counts.under_range += under_range(converter);
                     counts.total = converter.total();

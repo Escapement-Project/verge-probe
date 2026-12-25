@@ -14,7 +14,7 @@ use probe_rs::probe::DebugProbeError;
 
 use crate::dap::LinkError;
 use crate::probe::VergeTransport;
-use crate::stream::{self, Message, StreamError};
+use crate::stream::{self, Message, Parser, StreamError};
 
 /// The interface string the firmware gives it, which no debugger looks for.
 pub const INTERFACE_NAME: &str = "Verge Aux";
@@ -24,7 +24,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 /// What a probe can have waiting for a host: the 16 messages it keeps, the transfer already armed,
 /// and a reply to a request the last program never read.
 const WAITING: usize = 18;
-/// Stream messages kept while a caller reads only replies: about a second at the top rate.
+/// Stream messages kept while a caller reads only replies: about 0.7 s at the top rate.
 const KEPT_MESSAGES: usize = 1024;
 const ID_DAP_INVALID: u8 = 0xFF;
 
@@ -72,6 +72,7 @@ pub struct Aux<L: AuxLink> {
     messages: VecDeque<Vec<u8>>,
     /// Messages dropped because nobody read them.
     dropped: u64,
+    parser: Parser,
 }
 
 impl<L: AuxLink> Aux<L> {
@@ -85,6 +86,7 @@ impl<L: AuxLink> Aux<L> {
             link,
             messages: VecDeque::new(),
             dropped: 0,
+            parser: Parser::default(),
         };
         // Read before writing. A reply the last program never read waits behind the message ahead
         // of it, and the probe takes no request until that reply is on its way.
@@ -120,8 +122,10 @@ impl<L: AuxLink> Aux<L> {
     }
 
     fn keep(&mut self, message: Vec<u8>) {
-        if self.messages.len() == KEPT_MESSAGES {
-            self.messages.pop_front();
+        if self.messages.len() == KEPT_MESSAGES
+            && let Some(oldest) = self.messages.pop_front()
+        {
+            self.parser.pass(&oldest);
             self.dropped += 1;
         }
         self.messages.push_back(message);
@@ -160,7 +164,7 @@ impl<L: AuxLink> Aux<L> {
                 },
             };
             if stream::is_stream_message(&data) {
-                return Ok(Some(stream::parse(&data)?));
+                return Ok(Some(self.parser.parse(&data)?));
             }
         }
     }

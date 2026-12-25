@@ -547,7 +547,8 @@ with a window should give it a thread of its own.
 A capture switches between the Pro's two current ranges by itself. To hold the next one on the high
 range, call `set_energy_ranges(EnergyRanges::High)` before you start it. [Energy readings in
 detail](https://github.com/Escapement-Project/verge/blob/HEAD/docs/energy.md#the-two-current-ranges)
-says what each costs.
+says what each costs. `set_analog_input(true)` does the same for the Pro's analog input: the next
+capture reads it beside each sample, and only the stream carries it.
 
 ## Recording a stream
 
@@ -601,6 +602,15 @@ its total. `Began` says which happened. A start answers before anything is read,
 leaves nothing to clean up. Make the file after the start, and a refused start leaves an earlier
 file as it was.
 
+`EnergyStream::analog(true)` also records the Pro's analog input, the voltage on J19 pin 12. On
+firmware without it the start fails before it changes anything, with an error that says to update;
+`VergeInfo::supports_analog_input` asks first. A capture that runs already keeps what it has: its
+header's `analog_full_scale_mv` is `None` where it runs without the input. A recording has the input
+as the channel `AIN`, a CSV as the column `analog_microvolts`. `Counts::analog` gives its lowest,
+highest and mean for the stream, and `tickwave::Summary` for a file. [Energy readings in
+detail](https://github.com/Escapement-Project/verge/blob/HEAD/docs/energy.md#the-analog-input) says
+what the input can follow.
+
 `messages` gives the stream's messages from its header to its end. Once your closure returns true,
 it asks the probe to end the stream, and the probe sends the rest and then the end. It fails when
 the probe sends no header within two seconds of the start, or no end within two seconds of being
@@ -625,6 +635,12 @@ The writer writes a tickwave recording as it goes, at least once a second, so a 
 recovers what was written. `tickwave::Recorder` is the tickwave writer alone, with a snapshot of
 what is written for a view in the same program. `Format::named_by` gives the format a file's
 extension names. A sigrok session or CSV records an energy stream only.
+
+If you read the stream's bytes yourself, parse them with a `stream::Parser`, one for each stream.
+A capture's header says whether its samples carry the analog input, and the parser keeps that for
+the messages after it. `stream::parse` sees one message alone, so it refuses the header of a capture
+with the input on. `Converter::take_samples_with_analog` gives each sample with its code, and
+`stream::analog_microvolts` turns a code into a voltage.
 
 `start_dio` starts the DIO stream of a board without energy capture, over
 `pro::open_aux(&bus, &unit, Feature::Dio)`. Its first message is a `Message::DioHeader`, its end

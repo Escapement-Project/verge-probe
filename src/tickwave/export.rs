@@ -1,7 +1,7 @@
 //! A recording's pairs, pins and markers out to a CSV or sigrok session: whole pairs whose support
 //! overlaps the interval, with their own times, and the pins' levels and markers over it.
 
-use super::{Error, Result, header_from, nanos};
+use super::{AIN, Error, Result, header_from, nanos};
 use crate::record::{Sink, temp_beside};
 use crate::stream::{CurrentRange, Header, Sample};
 use escapement_tickwave_view::Recording;
@@ -35,6 +35,8 @@ struct Layout<'a> {
     i: usize,
     low: usize,
     under: usize,
+    /// The analog input's channel, where the capture read it.
+    analog: Option<usize>,
     /// Each reported pin, lowest first, and its channel.
     pins: Vec<(u8, usize)>,
 }
@@ -61,6 +63,10 @@ impl<'a> Layout<'a> {
             i: whole(channel("I")?)?,
             low: channel("low_range")?,
             under: channel("under_range")?,
+            analog: match header.analog_full_scale_mv {
+                Some(_) => Some(whole(channel(AIN)?)?),
+                None => None,
+            },
             pins,
             header,
         })
@@ -282,6 +288,13 @@ impl Pins {
     }
 }
 
+/// A pair with its tick and the analog input's code.
+struct Placed {
+    tick: i64,
+    sample: Sample,
+    analog: Option<u16>,
+}
+
 /// Pairs by index, with their sequence numbers and ranges.
 struct Pairs<'a> {
     layout: &'a Layout<'a>,
@@ -316,13 +329,13 @@ impl<'a> Pairs<'a> {
         from: i64,
         to: i64,
         cancel: &AtomicBool,
-    ) -> Result<Vec<(i64, Sample)>> {
+    ) -> Result<Vec<Placed>> {
         let l = self.layout;
         self.low.load(l, from, to, cancel)?;
         self.under.load(l, from, to, cancel)?;
-        let mut codes = [Vec::new(), Vec::new()];
-        for (k, c) in [l.v, l.i].into_iter().enumerate() {
-            let out = &mut codes[k];
+        // The pairs' indexes are the analog input's too: the Recorder places it with them.
+        let mut codes = [Vec::new(), Vec::new(), Vec::new()];
+        for (out, c) in codes.iter_mut().zip([l.v, l.i].into_iter().chain(l.analog)) {
             out.reserve((i1 - i0) as usize);
             l.recording.each_sample(c, i0, i1, cancel, |_, _, code| {
                 out.push(code);
@@ -356,9 +369,14 @@ impl<'a> Pairs<'a> {
                     .and_then(|c| u32::try_from(c).ok())
                     .ok_or(Error::NotVerge)
             };
-            pairs.push((
+            let analog = match l.analog {
+                Some(_) => Some(u16::try_from(code(2)?).map_err(|_| Error::NotVerge)?),
+                None => None,
+            };
+            pairs.push(Placed {
                 tick,
-                Sample {
+                analog,
+                sample: Sample {
                     sequence: self
                         .first_sequence
                         .wrapping_add(index as u32)
@@ -369,7 +387,7 @@ impl<'a> Pairs<'a> {
                     range: CurrentRange::new(self.low.level),
                     under_range: self.under.level,
                 },
-            ));
+            });
         }
         Ok(pairs)
     }
@@ -479,6 +497,11 @@ fn windows(layout: &Layout, from: i64, to: i64) -> impl Iterator<Item = (i64, i6
     })
 }
 
+fn write(sink: &mut Sink, pair: &Placed) -> Result<()> {
+    sink.samples_with_analog(&[pair.sample], pair.analog.as_slice())?;
+    Ok(())
+}
+
 /// A capture with no pins: the pairs whose support overlaps `interval`.
 fn export_pairs(
     layout: &Layout,
@@ -501,12 +524,9 @@ fn export_pairs(
         cancelled(cancel)?;
         let a = layout.recording.index_at(layout.v, w0)?.max(i0);
         let b = layout.recording.index_at(layout.v, w1)?.min(i1);
-        let samples: Vec<Sample> = pairs
-            .read(a, b.max(a), w0, w1, cancel)?
-            .into_iter()
-            .map(|(_, s)| s)
-            .collect();
-        sink.samples(&samples)?;
+        for pair in pairs.read(a, b.max(a), w0, w1, cancel)? {
+            write(sink, &pair)?;
+        }
     }
     Ok(())
 }
@@ -543,22 +563,24 @@ fn export_with_pins(
     // pair the probe didn't measure.
     let mut gap_seed = if first_tick.is_none_or(|t| t > start) {
         let j = layout.recording.index_at(layout.v, start + 1)?;
-        let mut sample = if j > 0 {
+        let (mut sample, analog) = if j > 0 {
             let at = runs.tick(j - 1);
             let mut seed = Pairs::new(layout, at, cancel)?;
-            seed.read(j - 1, j, at, at + 1, cancel)?[0].1
+            let pair = &seed.read(j - 1, j, at, at + 1, cancel)?[0];
+            (pair.sample, pair.analog)
         } else {
-            Sample {
+            let nothing = Sample {
                 sequence: 0,
                 time_ns: 0,
                 millivolts: 0,
                 nanoamps: 0,
                 range: CurrentRange::High,
                 under_range: false,
-            }
+            };
+            (nothing, None)
         };
         sample.time_ns = layout.ns(start);
-        Some(sample)
+        Some((sample, analog))
     } else {
         None
     };
@@ -589,12 +611,12 @@ fn export_with_pins(
                     continue;
                 }
                 if at > start
-                    && let Some(sample) = gap_seed.take()
+                    && let Some((sample, analog)) = gap_seed.take()
                 {
-                    sink.gap_sample(sample)?;
+                    sink.gap_sample_with_analog(sample, analog)?;
                 }
-                while let Some((_, sample)) = window.next_if(|(t, _)| *t < at) {
-                    sink.samples(&[sample])?;
+                while let Some(pair) = window.next_if(|pair| pair.tick < at) {
+                    write(sink, &pair)?;
                 }
                 let at_ns = layout.ns(at);
                 sink.advance_to(at_ns)?;
@@ -602,15 +624,15 @@ fn export_with_pins(
                 levels = now;
             }
         }
-        if let Some(sample) = gap_seed.take() {
-            sink.gap_sample(sample)?;
+        if let Some((sample, analog)) = gap_seed.take() {
+            sink.gap_sample_with_analog(sample, analog)?;
         }
-        for (_, sample) in window {
-            sink.samples(&[sample])?;
+        for pair in window {
+            write(sink, &pair)?;
         }
     }
-    if let Some(sample) = gap_seed.take() {
-        sink.gap_sample(sample)?;
+    if let Some((sample, analog)) = gap_seed.take() {
+        sink.gap_sample_with_analog(sample, analog)?;
     }
     sink.advance_to(layout.ns(interval.end))?;
     Ok(())

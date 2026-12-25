@@ -39,6 +39,8 @@ pub const I: usize = 1;
 pub const LOW_RANGE: usize = 2;
 pub const UNDER_RANGE: usize = 3;
 pub const FIRST_DIO: usize = 4;
+/// The analog input's channel, after the DIO pins' in a capture that reads the input.
+pub const AIN: &str = "AIN";
 /// The generator name markers carry as annotations.
 pub const GENERATOR: &str = "verge";
 pub const FORMAT: &str = "verge-energy";
@@ -142,6 +144,16 @@ fn int(scale: i64) -> AnalogCoding {
     AnalogCoding::Int(coding)
 }
 
+/// The analog input's raw 16-bit codes, in volts at its pin.
+fn analog_input(full_scale_mv: u16) -> AnalogCoding {
+    // The writer refuses the zero scale that an input without a full scale would have.
+    let scale = Ratio::new(u64::from(full_scale_mv), 65_536_000)
+        .map(Ratio::lowest)
+        .and_then(|r| Exact::new(r.num() as i64, r.den() as i64))
+        .unwrap_or(Exact::ZERO);
+    AnalogCoding::Int(IntCoding::new(16, false).with_scale(Some(scale)))
+}
+
 fn analog(name: &str, unit: &str, period: Ratio, coding: AnalogCoding) -> DeclaredChannel {
     DeclaredChannel::new(
         name.into(),
@@ -169,7 +181,9 @@ fn header_extra(header: &Header, context: &Context) -> BTreeMap<String, String> 
     };
     put(
         "stream_format",
-        if header.capture_id.is_some() {
+        if header.analog_full_scale_mv.is_some() {
+            "6"
+        } else if header.capture_id.is_some() {
             "4"
         } else {
             "3"
@@ -201,6 +215,9 @@ fn header_extra(header: &Header, context: &Context) -> BTreeMap<String, String> 
         put("previous_shunt_nanoamps", na.to_string());
     }
     put("high_range_only", header.high_range_only.to_string());
+    if let Some(mv) = header.analog_full_scale_mv {
+        put("analog_full_scale_mv", mv.to_string());
+    }
     if let Some(id) = header.capture_id {
         put("capture_id", hex::encode(id.as_bytes()));
     }
@@ -256,6 +273,10 @@ pub fn header_from(extra: &BTreeMap<String, String>) -> Option<Header> {
             None => None,
         },
         high_range_only: get(extra, "high_range_only")?,
+        analog_full_scale_mv: match extra.get("analog_full_scale_mv") {
+            Some(mv) => Some(mv.parse().ok()?),
+            None => None,
+        },
     })
 }
 
@@ -316,6 +337,9 @@ struct Open {
     converter: Converter,
     /// Each DIO channel's pin, in channel order.
     pins: Vec<u8>,
+    /// The channels with a sample for each pair: V, I and the analog input's, where the capture
+    /// reads it.
+    per_pair: Vec<usize>,
     /// The sequence number the next pair should carry.
     next: u32,
     /// The first pairs message's first pair: its tick.
@@ -733,6 +757,11 @@ impl Open {
             let initial = from_start && header.dio_levels & (1 << k) != 0;
             channels.push(digital(&format!("DIO{k}"), initial));
         }
+        let mut per_pair = vec![V, I];
+        if let Some(full_scale_mv) = header.analog_full_scale_mv {
+            per_pair.push(channels.len());
+            channels.push(analog(AIN, "V", period, analog_input(full_scale_mv)));
+        }
         let mut source = SourceHeader::new(SourceFormat::Other(FORMAT.into()), timebase);
         source.begin_s = Some(0.0);
         source.origin = -base;
@@ -754,6 +783,7 @@ impl Open {
             period: i64::from(header.period),
             converter: Converter::new(header),
             pins,
+            per_pair,
             next: header.first_sequence,
             first_pair: None,
             last_pair: None,
@@ -881,9 +911,10 @@ impl Open {
     }
 
     fn take_samples(&mut self) -> Result<()> {
-        for sample in self.converter.take_samples() {
+        let (samples, codes) = self.converter.take_samples_with_analog();
+        for (index, sample) in samples.iter().enumerate() {
             let at = self.at(sample.time_ns)?;
-            self.place_sample(at, &sample)?;
+            self.place_sample(at, sample, codes.get(index).copied())?;
         }
         Ok(())
     }
@@ -1022,7 +1053,9 @@ impl Open {
         Ok(())
     }
 
-    fn place_sample(&mut self, tick: i64, sample: &Sample) -> Result<()> {
+    /// `analog` is the analog input's code, which a capture that reads the input has for every
+    /// sample.
+    fn place_sample(&mut self, tick: i64, sample: &Sample, analog: Option<u16>) -> Result<()> {
         let mut lost_from = None;
         if let Some(run) = self
             .runs
@@ -1035,11 +1068,15 @@ impl Open {
             {
                 lost_from = Some(last + self.period);
             }
-            self.writer.run(V, tick, run.lost)?;
-            self.writer.run(I, tick, run.lost)?;
+            for &c in &self.per_pair {
+                self.writer.run(c, tick, run.lost)?;
+            }
         }
         self.writer.sample(V, u64::from(sample.millivolts))?;
         self.writer.sample(I, u64::from(sample.nanoamps))?;
+        if let (Some(&c), Some(code)) = (self.per_pair.get(2), analog) {
+            self.writer.sample(c, u64::from(code))?;
+        }
         let flags = [sample.range == CurrentRange::Low, sample.under_range];
         for (k, flag) in flags.into_iter().enumerate() {
             let c = LOW_RANGE + k;
@@ -1161,7 +1198,10 @@ impl Open {
         );
         // A stream that brought no pair has no sample for its losses to lie beside.
         let lost_after = if self.last_sample.is_some() && self.lost_after > 0 {
-            BTreeMap::from([(V, self.lost_after), (I, self.lost_after)])
+            self.per_pair
+                .iter()
+                .map(|&c| (c, self.lost_after))
+                .collect()
         } else {
             BTreeMap::new()
         };

@@ -7,9 +7,9 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{end, header, pairs};
-use escapement_verge_probe::record::{Format, RecordError, Sink, Writer, samplerate};
-use escapement_verge_probe::stream::{self, CurrentRange, DioLost, Edge, Edges, Sample};
+use common::{analog_header, analog_pairs, end, header, pairs};
+use escapement_verge_probe::record::{Context, Format, RecordError, Sink, Writer, samplerate};
+use escapement_verge_probe::stream::{self, CurrentRange, DioLost, Edge, Edges, Message, Sample};
 
 const CHUNK: usize = 1 << 20;
 
@@ -236,8 +236,9 @@ fn csv_of(messages: &[Vec<u8>]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("stream.csv");
     let mut writer = Writer::create(&path, Format::Csv, Default::default()).unwrap();
+    let mut parser = stream::Parser::default();
     for message in messages {
-        writer.send(stream::parse(message).unwrap()).unwrap();
+        writer.send(parser.parse(message).unwrap()).unwrap();
     }
     writer.finish().unwrap();
     std::fs::read_to_string(&path)
@@ -428,6 +429,131 @@ fn a_full_disk_fails_the_writer() {
     assert!(error.to_string().contains("No space left"), "{error}");
 }
 
+/// The analog input's column comes after `range`, in microvolts, and an edge's row leaves it empty:
+/// the pairs either side of a loss, a pause and a held range each keep their own reading.
+#[test]
+fn csv_gives_each_pair_its_analog_reading() {
+    let mut paused = analog_pairs(6, 2);
+    paused[1] = 1;
+    paused[6..14].copy_from_slice(&9_500_000u64.to_le_bytes());
+    let csv = csv_of(&[
+        analog_header(0b0001, 0),
+        analog_pairs(1, 2),
+        // Pair 3 is lost.
+        analog_pairs(4, 2),
+        Edges::new(0, vec![edge(3_500_000, 1)]).to_bytes(),
+        paused,
+        end(2, 7),
+    ]);
+    assert_eq!(
+        csv[0],
+        "sequence,time_ns,millivolts,nanoamps,range,analog_microvolts,dio0,dio_gap"
+    );
+    // Codes of 100 a pair, 6.000 V full scale: 9155.27 µV each hundred.
+    let readings: Vec<(&str, &str)> = csv[1..]
+        .iter()
+        .map(|row| {
+            let fields: Vec<&str> = row.split(',').collect();
+            assert_eq!(fields.len(), 8, "{row}");
+            (fields[0], fields[5])
+        })
+        .collect();
+    assert_eq!(
+        readings,
+        [
+            ("1", "9155"),
+            ("2", "18311"),
+            ("4", "36621"),
+            ("", ""),
+            ("5", "45776"),
+            ("6", "54932"),
+            ("7", "64087"),
+        ]
+    );
+}
+
+/// The last pair waits for the next one's current where the range switched. The end writes it with
+/// its own reading of the analog input.
+#[test]
+fn a_pair_waiting_at_the_end_keeps_its_analog_reading() {
+    let mut switched = analog_pairs(1, 3);
+    switched[16 + 2 * 7 + 4] = 0;
+    let csv = csv_of(&[analog_header(0, 0), switched, end(2, 3)]);
+    let readings: Vec<(&str, &str)> = csv[1..]
+        .iter()
+        .map(|row| {
+            let fields: Vec<&str> = row.split(',').collect();
+            (fields[4], fields[5])
+        })
+        .collect();
+    assert_eq!(
+        readings,
+        [("low", "9155"), ("low", "18311"), ("high", "27466")]
+    );
+}
+
+/// The analog input is the third analog channel, AIN, in volts, and a gap repeats its last
+/// reading as it does V's.
+#[test]
+fn a_sigrok_session_has_the_analog_input_as_ain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.sr");
+    let mut writer = Writer::create(&path, Format::Sigrok, Context::default()).unwrap();
+    let mut parser = stream::Parser::default();
+    for message in [
+        analog_header(0, 0),
+        analog_pairs(1, 2),
+        analog_pairs(5, 2),
+        end(2, 6),
+    ] {
+        writer.send(parser.parse(&message).unwrap()).unwrap();
+    }
+    writer.finish().unwrap();
+    let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+    // GAP and UNDER, then V, mA and AIN.
+    assert_eq!(read(&mut zip, "logic-1-1"), [0, 0, 1, 1, 0, 0]);
+    assert_eq!(
+        floats(&read(&mut zip, "analog-1-5-1")),
+        [
+            0.009_155, 0.018_311, 0.018_311, 0.018_311, 0.045_776, 0.054_932
+        ]
+    );
+    let metadata = String::from_utf8(read(&mut zip, "metadata")).unwrap();
+    assert!(
+        metadata.contains("total analog=3\n") && metadata.contains("analog5=AIN\n"),
+        "{metadata}"
+    );
+}
+
+/// A sink of a stream with the input takes samples without its codes too: nothing in CSV, 0 V in
+/// a sigrok session, which has a value for every sample.
+#[test]
+fn samples_without_codes_leave_the_analog_column_empty() {
+    let Message::Header(header) = stream::Parser::default()
+        .parse(&analog_header(0, 0))
+        .unwrap()
+    else {
+        panic!("a header");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (csv, sr) = (dir.path().join("a.csv"), dir.path().join("a.sr"));
+    for (path, is_csv) in [(&csv, true), (&sr, false)] {
+        let mut sink = Sink::create(path, is_csv).unwrap();
+        sink.begin_stream(&header, 0).unwrap();
+        sink.samples(&[sample(1, 0, 3300, 1)]).unwrap();
+        sink.samples_with_analog(&[sample(2, 1, 3300, 1)], &[100])
+            .unwrap();
+        sink.finish().unwrap();
+    }
+    let csv = std::fs::read_to_string(&csv).unwrap();
+    assert!(
+        csv.ends_with("1,0,3300,1,low,\n2,1000000,3300,1,low,9155\n"),
+        "{csv}"
+    );
+    let mut zip = zip::ZipArchive::new(File::open(&sr).unwrap()).unwrap();
+    assert_eq!(floats(&read(&mut zip, "analog-1-5-1")), [0.0, 0.009_155]);
+}
+
 /// A tickwave recording from the simulated Pro holds every pair the reader counted, its channels,
 /// and where it came from; finishing it leaves nothing beside it.
 #[cfg(feature = "tickwave")]
@@ -435,7 +561,7 @@ fn a_full_disk_fails_the_writer() {
 fn a_tickwave_writer_holds_every_pair_and_its_header() {
     use escapement_verge_probe::Bus;
     use escapement_verge_probe::sim::SimBus;
-    use escapement_verge_probe::stream::{EnergyStream, Message, Reader};
+    use escapement_verge_probe::stream::{EnergyStream, Reader};
     use escapement_verge_probe::tickwave::format::decode::Footer;
     use escapement_verge_probe::tickwave::format::header::ChannelKind;
     use escapement_verge_probe::verge_aux::Aux;
@@ -475,4 +601,42 @@ fn a_tickwave_writer_holds_every_pair_and_its_header() {
     assert!(escapement_verge_probe::tickwave::header_from(&source.extra).is_some());
     assert_eq!(source.extra["end_reason"], "stopped");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// A stream without the analog input gives the files 0.9.0, from before there was one, made of it:
+/// the CSV to the byte, and every entry of the sigrok session.
+#[test]
+fn a_capture_without_the_input_is_written_as_it_was_before() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plain-capture");
+    let stream = std::fs::read_to_string(fixtures.join("stream.hex")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, format) in [
+        ("recorded.csv", Format::Csv),
+        ("recorded.sr", Format::Sigrok),
+    ] {
+        let path = dir.path().join(name);
+        let mut writer = Writer::create(&path, format, Context::default()).unwrap();
+        for line in stream.lines() {
+            let message = stream::parse(&hex::decode(line).unwrap()).unwrap();
+            writer.send(message).unwrap();
+        }
+        writer.finish().unwrap();
+        if format == Format::Csv {
+            let (now, before) = (std::fs::read(&path), std::fs::read(fixtures.join(name)));
+            assert!(now.unwrap() == before.unwrap(), "the CSV changed");
+            continue;
+        }
+        let entries = |path: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+            (0..zip.len())
+                .map(|index| {
+                    let mut entry = zip.by_index(index).unwrap();
+                    let mut bytes = Vec::new();
+                    entry.read_to_end(&mut bytes).unwrap();
+                    (entry.name().unwrap().into_owned(), bytes)
+                })
+                .collect()
+        };
+        assert_eq!(entries(&path), entries(&fixtures.join(name)));
+    }
 }

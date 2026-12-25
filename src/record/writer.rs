@@ -174,7 +174,7 @@ impl Drop for SinkWriter {
 fn write(mut sink: Sink, markers: bool, receive: &mpsc::Receiver<Message>) -> Result<()> {
     let mut converter: Option<Converter> = None;
     let mut next_sequence = None;
-    let mut held: Vec<Sample> = Vec::new();
+    let mut held: (Vec<Sample>, Vec<u16>) = Default::default();
     let mut pins = 0;
     // The time every edge up to which has come: the last pair written, or a later edge or loss.
     let mut dio_known: Option<u64> = None;
@@ -207,8 +207,9 @@ fn write(mut sink: Sink, markers: bool, receive: &mpsc::Receiver<Message>) -> Re
                 }
                 next_sequence = Some(pairs.first_sequence.wrapping_add(pairs.pairs.len() as u32));
                 converter.add_message(&pairs);
-                dio_known = dio_known.max(held.last().map(|sample| sample.time_ns));
-                sink.samples(&std::mem::replace(&mut held, converter.take_samples()))?;
+                dio_known = dio_known.max(held.0.last().map(|sample| sample.time_ns));
+                sink.samples_with_analog(&held.0, &held.1)?;
+                held = converter.take_samples_with_analog();
             }
             _ if converter.is_none() => {}
             Message::Edges(edges) => {
@@ -235,15 +236,17 @@ fn write(mut sink: Sink, markers: bool, receive: &mpsc::Receiver<Message>) -> Re
     // At the end, or wherever the stream stopped: a pair still waiting keeps its own current.
     if let Some(converter) = converter.as_mut() {
         converter.end();
-        held.extend(converter.take_samples());
+        let (samples, codes) = converter.take_samples_with_analog();
+        held.0.extend(samples);
+        held.1.extend(codes);
     }
     // Without the stream's end, an edge among the pairs still held may not have come.
     if !ended
         && pins != 0
-        && let Some(known) = dio_known.or(held.first().map(|sample| sample.time_ns))
+        && let Some(known) = dio_known.or(held.0.first().map(|sample| sample.time_ns))
     {
         sink.dio_state(known.saturating_add(1), None);
     }
-    sink.samples(&held)?;
+    sink.samples_with_analog(&held.0, &held.1)?;
     sink.finish()
 }

@@ -3,7 +3,8 @@
 //!
 //! The target is a sleeping microcontroller that wakes for 10 ms every 100 ms: 20 µA asleep and
 //! 5 mA awake, at 3.3 V while the Pro's supply is on and nothing while it is off. It holds DIO3 high
-//! while awake, a marker a stream can report. Its values are made up; only their shape matters to a
+//! while awake, a marker a stream can report. The analog input is on a sensor it powers while awake,
+//! which settles towards 1.25 V each time. Its values are made up; only their shape matters to a
 //! host.
 
 use std::time::Duration;
@@ -30,6 +31,11 @@ const ASLEEP_NANOAMPS: u32 = 20_000;
 const AWAKE_NANOAMPS: u32 = 5_000_000;
 const PERIOD_MICROS: u64 = 100_000;
 const AWAKE_MICROS: u64 = 10_000;
+/// The sensor on the analog input: what it settles to, and how fast it rises and falls.
+const SENSOR_VOLTS: f64 = 1.25;
+const SENSOR_RISE_MICROS: f64 = 2_000.0;
+const SENSOR_FALL_MICROS: f64 = 10_000.0;
+const ANALOG_FULL_SCALE_MV: u16 = 6_000;
 /// The 350 mA setting's low range ends at 2 mA (100 mV across 50 Ω).
 const LOW_RANGE_NANOAMPS: u32 = 2_000_000;
 /// A high-range code under this is marked under range: the table's zero-current code, the
@@ -71,6 +77,8 @@ pub struct SimEnergy {
     dio_stamped: Option<u64>,
     /// `0x90` mode 14: the next start holds the high range, and clears this.
     pub high_range_next: bool,
+    /// `0x90` mode 16: the next start reads the analog input, and clears this.
+    pub analog_next: bool,
     /// Stream messages an event produced ahead of the next read: the last pairs of a capture a
     /// start replaced.
     outbox: Vec<Vec<u8>>,
@@ -99,6 +107,8 @@ const DIO_CLOCK_HZ: u32 = 1_000_000;
 
 const FULL_SCALE_MV: u32 = 3_000;
 const PAIRS_A_MESSAGE: u64 = 99;
+/// With the analog input's code beside each.
+const ANALOG_PAIRS_A_MESSAGE: u64 = 70;
 const ASKED: u8 = 1;
 const STOPPED_END: u8 = 2;
 const RESTARTED: u8 = 3;
@@ -113,16 +123,19 @@ pub struct Capture {
     pub banked: (u64, u64),
     /// The capture holds the high range (`0x90` mode 14).
     pub high_range_only: bool,
+    /// The capture reads the analog input (`0x90` mode 16).
+    pub analog: bool,
 }
 
 impl Capture {
-    fn new(since: Duration, rate: u32, high_range_only: bool) -> Self {
+    fn new(since: Duration, rate: u32, high_range_only: bool, analog: bool) -> Self {
         Self {
             since,
             rate,
             stopped_at: None,
             banked: (0, 0),
             high_range_only,
+            analog,
         }
     }
 
@@ -425,7 +438,8 @@ impl SimEnergy {
                     let tail = self.stream_messages(now);
                     self.outbox.extend(tail);
                     let high_range_only = std::mem::take(&mut self.high_range_next);
-                    self.capture = Some(Capture::new(now, rate, high_range_only));
+                    let analog = std::mem::take(&mut self.analog_next);
+                    self.capture = Some(Capture::new(now, rate, high_range_only, analog));
                     if self.boot == 0 {
                         static BOOT: std::sync::atomic::AtomicU64 =
                             std::sync::atomic::AtomicU64::new(1);
@@ -527,6 +541,14 @@ impl SimEnergy {
                 self.high_range_next = *ranges == 1;
                 OK
             }),
+            [16, inputs] => reply.push(if !pro {
+                UNAVAILABLE
+            } else if *inputs > 1 {
+                BAD_ARGUMENT
+            } else {
+                self.analog_next = *inputs == 1;
+                OK
+            }),
             _ => reply[1] = DAP_ERROR,
         }
         reply
@@ -553,6 +575,23 @@ impl SimEnergy {
         let [c0, c1] = current_code.to_le_bytes();
         let under = !low && current_code < UNDER_RANGE_CODE;
         ([v0, v1, c0, c1, u8::from(low) | u8::from(under) << 1], low)
+    }
+
+    /// The analog input's code `micros` into the capture.
+    fn analog_code(&self, micros: u64) -> u16 {
+        if !self.supply_on {
+            return 0;
+        }
+        let into = micros % PERIOD_MICROS;
+        let rise = |micros: u64| 1.0 - (-(micros as f64) / SENSOR_RISE_MICROS).exp();
+        let settled = if into < AWAKE_MICROS {
+            rise(into)
+        } else {
+            let asleep = (into - AWAKE_MICROS) as f64;
+            rise(AWAKE_MICROS) * (-asleep / SENSOR_FALL_MICROS).exp()
+        };
+        let full_scale = f64::from(ANALOG_FULL_SCALE_MV) / 1000.0;
+        (SENSOR_VOLTS * settled / full_scale * 65_536.0) as u16
     }
 
     /// The marker's level `micros` into the capture.
@@ -632,7 +671,7 @@ impl SimEnergy {
         levels: u8,
     ) -> Vec<u8> {
         // The simulator's timer runs at the rate itself: one count a pair.
-        let mut header = vec![0xA1, 4];
+        let mut header = vec![0xA1, if capture.analog { 6 } else { 4 }];
         header.extend_from_slice(&capture.rate.to_le_bytes());
         header.extend_from_slice(&1u32.to_le_bytes());
         header.push(1);
@@ -661,6 +700,9 @@ impl SimEnergy {
             0,
             0,
         ]);
+        if capture.analog {
+            header.extend_from_slice(&ANALOG_FULL_SCALE_MV.to_le_bytes());
+        }
         header
     }
 
@@ -686,14 +728,23 @@ impl SimEnergy {
         };
         // Each pairs message, then the edges up to its last pair, as the probe sends them.
         let available = capture.pairs(now);
+        let most = if capture.analog {
+            ANALOG_PAIRS_A_MESSAGE
+        } else {
+            PAIRS_A_MESSAGE
+        };
         while stream.next < available {
-            let count = (available - stream.next).min(PAIRS_A_MESSAGE);
+            let count = (available - stream.next).min(most);
             let mut message = vec![0xA0, 0];
             message.extend_from_slice(&((stream.next + 1) as u32).to_le_bytes());
             message.extend_from_slice(&(capture.micros(stream.next) * 1_000).to_le_bytes());
             message.extend_from_slice(&(count as u16).to_le_bytes());
             for n in stream.next..stream.next + count {
                 message.extend_from_slice(&self.pair(&capture, n).0);
+                if capture.analog {
+                    let code = self.analog_code(capture.micros(n));
+                    message.extend_from_slice(&code.to_le_bytes());
+                }
             }
             messages.push(message);
             stream.next += count;

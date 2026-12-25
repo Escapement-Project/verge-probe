@@ -10,8 +10,8 @@ use escapement_tickwave_view::spans::ChannelPlace;
 use escapement_tickwave_view::{Cache, Recording, Statistics};
 
 use super::wakeups::WakeUps;
-use super::{Error, Result, being_written, end_reason_from, finished_header};
-use crate::stream::EndReason;
+use super::{AIN, Error, Result, being_written, end_reason_from, finished_header};
+use crate::stream::{AnalogInput, EndReason};
 
 /// A whole recording in figures. Times are in seconds.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -21,6 +21,8 @@ pub struct Summary {
     /// Nothing in a recording of pins alone.
     pub energy: Option<Energy>,
     pub pins: Vec<Pin>,
+    /// Nothing in a recording without the analog input, or without a sample.
+    pub analog: Option<AnalogInput>,
     /// Why the stream ended. Nothing where it broke off, as when the probe is unplugged.
     pub end: Option<EndReason>,
 }
@@ -155,7 +157,7 @@ impl Summary {
             ..Summary::default()
         };
         if let Some(i) = recording.channel("I") {
-            summary.energy = energy(recording, i, &seconds, cancel)?;
+            (summary.energy, summary.analog) = sampled(recording, i, &seconds, cancel)?;
         }
         for pin in 0..4u8 {
             if let Some(channel) = recording.channel(&format!("DIO{pin}")) {
@@ -168,12 +170,13 @@ impl Summary {
     }
 }
 
-fn energy(
+/// The energy and the analog input, from one read of the samples.
+fn sampled(
     recording: &Recording,
     i: usize,
     seconds: &impl Fn(f64) -> f64,
     cancel: &AtomicBool,
-) -> Result<Option<Energy>> {
+) -> Result<(Option<Energy>, Option<AnalogInput>)> {
     let whole = 0..recording.length();
     let statistics = recording.statistics(whole.clone(), cancel)?;
     let of = |statistics: &Statistics, name: &str| {
@@ -192,12 +195,24 @@ fn energy(
     let averaged = recording.statistics(periods, cancel)?;
     let mean = |name: &str| of(&averaged, name).map(|statistics| statistics.mean());
     let (Some(amps), Some(volts), Some(watts)) = (mean("I")?, mean("V")?, mean("P")?) else {
-        return Ok(None);
+        return Ok((None, None));
     };
+    let analog = match recording.channel(AIN) {
+        Some(_) => {
+            let input = of(&statistics, AIN)?;
+            input.min.zip(input.max).zip(mean(AIN)?)
+        }
+        None => None,
+    };
+    let analog = analog.map(|((lowest, highest), mean)| AnalogInput {
+        lowest,
+        highest,
+        mean,
+    });
     let under_range = recording.channel("under_range").ok_or(Error::NotVerge)?;
     let timebase = recording.timebase();
     let cycle = found.and_then(|found| Cycle::over(&found, &whole, timebase));
-    Ok(Some(Energy {
+    let energy = Energy {
         samples: current.samples,
         unmeasured: seconds(current.unmeasured(&whole, &whole).as_f64()).max(0.0),
         // A digital channel, as a pin's is.
@@ -210,7 +225,8 @@ fn energy(
         joules: power.integral(timebase),
         coulombs: current.integral(timebase),
         cycle,
-    }))
+    };
+    Ok((Some(energy), analog))
 }
 
 fn pin(

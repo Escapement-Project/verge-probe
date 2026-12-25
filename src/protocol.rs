@@ -32,6 +32,9 @@ pub(crate) const CAP_MARKS: u32 = 1 << 7;
 pub(crate) const CAP_CAPTURE_ID: u32 = 1 << 8;
 pub(crate) const CAP_ENERGY_RANGES: u32 = 1 << 9;
 pub(crate) const CAP_DIO_STREAM: u32 = 1 << 10;
+pub(crate) const CAP_ANALOG_INPUT: u32 = 1 << 11;
+/// What a [`crate::CommandError::Unsupported`] names where the firmware has no analog input.
+pub(crate) const NO_ANALOG_INPUT: &str = "the analog input; update the firmware first";
 pub(crate) const CAP_SPI: u32 = 1 << 3;
 pub(crate) const CAP_I2C: u32 = 1 << 4;
 pub(crate) const SPI_SOURCE_HZ: u32 = 96_000_000;
@@ -154,6 +157,11 @@ impl VergeInfo {
         self.extended_capabilities & CAP_DIO_STREAM != 0
     }
 
+    /// Whether a capture can read the analog input with each pair (`0x90` mode 16).
+    pub fn supports_analog_input(&self) -> bool {
+        self.extended_capabilities & CAP_ANALOG_INPUT != 0
+    }
+
     /// Whether the firmware can switch the target supply.
     pub fn supports_target_power(&self) -> bool {
         self.capabilities & CAP_TARGET_POWER != 0
@@ -265,6 +273,7 @@ impl VergeInfo {
                 (CAP_CAPTURE_ID, "capture identity"),
                 (CAP_ENERGY_RANGES, "energy range setting"),
                 (CAP_DIO_STREAM, "DIO streams"),
+                (CAP_ANALOG_INPUT, "analog input"),
             ]
             .into_iter()
             .filter(|(bit, _)| self.extended_capabilities & bit != 0)
