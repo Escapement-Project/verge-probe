@@ -9,7 +9,7 @@ use nusb::transfer::{
 };
 use nusb::{DeviceInfo, ErrorKind, MaybeFuture};
 
-use crate::bus::{Bus, BusError, UsbDevice};
+use crate::bus::{Bus, BusError, SerialPort, UsbDevice};
 use crate::dap::{DapLink, LinkError};
 use crate::hid::HidRom;
 use crate::ids;
@@ -206,6 +206,88 @@ fn rom_path<'a>(
         .ok_or_else(|| "its HID interface is not ready yet".into())
 }
 
+/// `info`'s serial ports, from sysfs. The serialport crate opens the computer's built-in ports to
+/// list them, which changes the control lines of whatever is connected there.
+#[cfg(target_os = "linux")]
+fn serial_ports(info: &DeviceInfo) -> Vec<SerialPort> {
+    info.interfaces()
+        .flat_map(|interface| {
+            ttys(info.sysfs_path(), interface.interface_number())
+                .into_iter()
+                .map(|tty| SerialPort {
+                    path: format!("/dev/{tty}"),
+                    interface: interface.interface_string().map(str::to_owned),
+                })
+        })
+        .collect()
+}
+
+/// The terminals of interface `number` of the USB device at sysfs path `usb`. An interface's
+/// directory is named for its device, configuration and number, as in `1-2:1.3`.
+#[cfg(target_os = "linux")]
+fn ttys(usb: &std::path::Path, number: u8) -> Vec<String> {
+    let names = |directory: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
+    };
+    names(usb)
+        .into_iter()
+        .filter(|name| {
+            name.split_once(':')
+                .and_then(|(_, interface)| interface.split_once('.'))
+                .is_some_and(|(_, interface)| interface.parse() == Ok(number))
+        })
+        .flat_map(|name| names(&usb.join(name).join("tty")))
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serial_ports(info: &DeviceInfo) -> Vec<SerialPort> {
+    let all = serialport::available_ports().unwrap_or_else(|error| {
+        tracing::debug!("could not list serial ports: {error}");
+        Vec::new()
+    });
+    let mut ports: Vec<(Option<u8>, SerialPort)> = all
+        .into_iter()
+        .filter_map(|port| {
+            let serialport::SerialPortType::UsbPort(usb) = port.port_type else {
+                return None;
+            };
+            let same_serial = match (usb.serial_number.as_deref(), info.serial_number()) {
+                (Some(port), Some(device)) => port.eq_ignore_ascii_case(device),
+                _ => false,
+            };
+            // macOS lists each port twice. Opening the /dev/tty one waits for a modem's carrier.
+            let twin = port.port_name.starts_with("/dev/tty.");
+            let ids = (usb.vid, usb.pid) == (info.vendor_id(), info.product_id());
+            (ids && same_serial && !twin).then(|| {
+                // macOS gives the data interface, one after the control interface that has the name.
+                let control = usb
+                    .interface
+                    .map(|number| number.saturating_sub(u8::from(cfg!(target_os = "macos"))));
+                let interface = info
+                    .interfaces()
+                    .find(|interface| Some(interface.interface_number()) == control)
+                    .and_then(|interface| interface.interface_string())
+                    .map(str::to_owned);
+                (
+                    control,
+                    SerialPort {
+                        path: port.port_name,
+                        interface,
+                    },
+                )
+            })
+        })
+        .collect();
+    ports.sort_by_key(|(number, _)| *number);
+    ports.into_iter().map(|(_, port)| port).collect()
+}
+
 impl Bus for UsbBus {
     type Dap = NusbDap;
     type Isp = HidRom;
@@ -226,6 +308,16 @@ impl Bus for UsbBus {
             .map_err(|error| BusError::Enumerate(error.to_string()))?
             .map(|info| describe(&info))
             .collect())
+    }
+
+    fn serial_ports(&self, device: &UsbDevice) -> Vec<SerialPort> {
+        match self.find(device) {
+            Ok(info) => serial_ports(&info),
+            Err(error) => {
+                tracing::debug!("no serial ports: {error}");
+                Vec::new()
+            }
+        }
     }
 
     fn open_dap(&self, device: &UsbDevice) -> Result<NusbDap, BusError> {
@@ -518,5 +610,36 @@ impl Drop for NusbAux {
         while self.input.pending() > 0 {
             self.input.wait_next_complete(COMMAND_TIMEOUT);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_serial_port_is_found_under_its_own_interface() {
+        let usb = tempfile::tempdir().unwrap();
+        for directory in [
+            "3-1.4:1.0",
+            "3-1.4:1.1/tty/ttyACM4",
+            "3-1.4:1.2",
+            "3-1.4:1.4/tty/ttyACM11",
+            "3-1.4:1.14/tty/ttyACM9",
+            "power",
+        ] {
+            std::fs::create_dir_all(usb.path().join(directory)).unwrap();
+        }
+        let found = [0, 1, 2, 4].map(|number| ttys(usb.path(), number));
+        assert_eq!(
+            found,
+            [
+                vec![],
+                vec!["ttyACM4".to_owned()],
+                vec![],
+                vec!["ttyACM11".to_owned()]
+            ]
+        );
+        assert!(ttys(&usb.path().join("gone"), 1).is_empty());
     }
 }

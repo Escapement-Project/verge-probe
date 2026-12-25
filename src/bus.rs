@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use mboot::protocols::Protocol;
 
+use crate::board::Board;
 use crate::dap::{DapLink, LinkError};
 use crate::ids::{self, Role};
 use crate::verge_aux::AuxLink;
@@ -55,6 +56,32 @@ impl fmt::Display for UsbDevice {
     }
 }
 
+/// A serial port a probe offers beside its debug interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SerialPort {
+    /// What a terminal opens: `/dev/ttyACM0`, `/dev/cu.usbmodem1101` or `COM5`.
+    pub path: String,
+    /// The USB interface's own name, where it has one and the platform reports it.
+    pub interface: Option<String>,
+}
+
+impl SerialPort {
+    /// The names Verge gives the interfaces of its serial ports.
+    pub const VERGE: &str = "Verge VCOM";
+    pub const VERGE_SECOND: &str = "Verge VCOM2";
+
+    /// The connector its pins are on, where `board` has more than one port and this one says
+    /// which it is.
+    #[must_use]
+    pub fn connector(&self, board: Board) -> Option<&'static str> {
+        match (board, self.interface.as_deref()?) {
+            (Board::McuLinkPro, SerialPort::VERGE) => Some("J19"),
+            (Board::McuLinkPro, SerialPort::VERGE_SECOND) => Some("J26"),
+            _ => None,
+        }
+    }
+}
+
 /// Why USB could not list or open a device.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BusError {
@@ -85,6 +112,9 @@ pub trait Bus {
     /// Every device, whatever its ID. How the tool finds a unit whose new image enumerates under
     /// an ID [`Bus::devices`] leaves out.
     fn every_device(&self) -> Result<Vec<UsbDevice>, BusError>;
+    /// The serial ports `device` offers, in the order of its interfaces. Opens none of them, so it
+    /// works while another program has one open. Empty where the system has not made them yet.
+    fn serial_ports(&self, device: &UsbDevice) -> Vec<SerialPort>;
     /// Claims a probe's CMSIS-DAP v2 interface.
     fn open_dap(&self, device: &UsbDevice) -> Result<Self::Dap, BusError>;
     /// Claims a unit's Verge Aux interface.

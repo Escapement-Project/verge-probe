@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::board;
 pub use crate::board::Board;
-use crate::bus::{Bus, BusError, UsbDevice};
+use crate::bus::{Bus, BusError, SerialPort, UsbDevice};
 use crate::dap::{self, LinkError};
 use crate::detect::{self, Firmware, Hardware, Jumpered, State, Unit};
 use crate::ids::Role;
@@ -613,6 +613,10 @@ impl<B: Bus> Bus for Watch<'_, B> {
 
     fn every_device(&self) -> Result<Vec<UsbDevice>, BusError> {
         self.bus.every_device()
+    }
+
+    fn serial_ports(&self, device: &UsbDevice) -> Vec<SerialPort> {
+        self.bus.serial_ports(device)
     }
 
     fn open_dap(&self, device: &UsbDevice) -> Result<B::Dap, BusError> {

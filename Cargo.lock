@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "escapement-verge-probe"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "clap",
  "csv",
@@ -753,6 +753,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serialport",
  "sha2 0.11.1",
  "srec",
  "tempfile",

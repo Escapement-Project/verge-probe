@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::bus::{Bus, BusError, UsbDevice};
+use crate::bus::{Bus, BusError, SerialPort, UsbDevice};
 use crate::dap::{self as cmsis_dap, LinkError, Ours};
 use crate::ids::{self, Role};
 use crate::image::{Image, PAGE};
@@ -606,6 +606,19 @@ fn ours_product(recorded: &str, board: Option<u8>) -> String {
         "Verge Pro CMSIS-DAP".to_owned()
     } else {
         recorded.to_owned()
+    }
+}
+
+/// The names of a unit's serial interfaces, `None` for one whose name was not recorded: stock's.
+fn serial_interfaces(u: &SimUnit) -> &'static [Option<&'static str>] {
+    match (&u.mode, u.board) {
+        _ if u.instance.is_none() => &[],
+        (Mode::Firmware(SimFirmware::Ours { .. }), Some(Ours::BOARD_MCU_LINK_PRO)) => {
+            &[Some(SerialPort::VERGE), Some(SerialPort::VERGE_SECOND)]
+        }
+        (Mode::Firmware(SimFirmware::Ours { .. }), _) => &[Some(SerialPort::VERGE)],
+        (Mode::Firmware(SimFirmware::Stock { .. }), _) => &[None],
+        _ => &[],
     }
 }
 
@@ -1274,6 +1287,25 @@ impl Bus for SimBus {
         Ok((0..world.units.len())
             .filter_map(|unit| world.device(unit))
             .collect())
+    }
+
+    fn serial_ports(&self, device: &UsbDevice) -> Vec<SerialPort> {
+        let world = self.world();
+        let Some(unit) = world.unit_for(device) else {
+            return Vec::new();
+        };
+        let first: usize = world.units[..unit]
+            .iter()
+            .map(|other| serial_interfaces(other).len())
+            .sum();
+        serial_interfaces(&world.units[unit])
+            .iter()
+            .zip(first..)
+            .map(|(interface, number)| SerialPort {
+                path: format!("/dev/ttyACM{number}"),
+                interface: interface.map(str::to_owned),
+            })
+            .collect()
     }
 
     fn open_dap(&self, device: &UsbDevice) -> Result<SimDap, BusError> {

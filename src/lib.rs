@@ -36,7 +36,7 @@ pub mod update;
 pub mod usb;
 pub mod version;
 
-pub use bus::{Bus, UsbDevice};
+pub use bus::{Bus, SerialPort, UsbDevice};
 pub use detect::{Firmware, State, Unit, detect};
 pub use image::Image;
 pub use paths::{Offer, Path, offer};

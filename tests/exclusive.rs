@@ -11,7 +11,7 @@ use std::time::Duration;
 use escapement_verge_probe::batch::{
     Armed, Batch, Board, Filter, Observer, OursFilter, Record, Settled, StockFilter,
 };
-use escapement_verge_probe::bus::{BusError, UsbDevice};
+use escapement_verge_probe::bus::{BusError, SerialPort, UsbDevice};
 use escapement_verge_probe::dap::{DapLink, LinkError};
 use escapement_verge_probe::progress::Progress;
 use escapement_verge_probe::sim::{SimBus, SimDap, SimFirmware, SimRom, firmware_image};
@@ -61,6 +61,10 @@ impl Bus for Exclusive<'_> {
     fn every_device(&self) -> Result<Vec<UsbDevice>, BusError> {
         self.bus.every_device()
     }
+    fn serial_ports(&self, device: &UsbDevice) -> Vec<SerialPort> {
+        self.bus.serial_ports(device)
+    }
+
     fn open_dap(&self, device: &UsbDevice) -> Result<Held, BusError> {
         if !self.open.lock().unwrap().insert(device.instance.clone()) {
             self.busy.fetch_add(1, Ordering::Relaxed);
