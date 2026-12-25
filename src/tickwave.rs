@@ -52,6 +52,8 @@ mod export;
 pub use export::export;
 mod recorder;
 pub use recorder::Recorder;
+mod summary;
+pub use summary::{Cycle, Energy, Period, Pin, Summary, UNPOWERED_VOLTS};
 pub mod wakeups;
 
 #[cfg(test)]
@@ -93,6 +95,9 @@ pub enum Error {
     Cancelled,
     #[error("{} is still being recorded", .0.display())]
     BeingWritten(PathBuf),
+    /// [`compacted`] finishes it.
+    #[error("{} was cut off before its end", .0.display())]
+    CutOff(PathBuf),
     #[error("the recording is closed")]
     Closed,
     #[error("the recorder's disk writer stopped")]

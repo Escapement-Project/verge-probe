@@ -2184,3 +2184,170 @@ fn a_recorder_finishes_its_recording_compacted_and_closes_it_without() {
         "finish compacted it"
     );
 }
+
+/// A second at 1000 samples: asleep at 10 µA, and awake at 90 µA for 10 ms from 50 ms on, every
+/// 100 ms, the one at 650 ms for 30. The probe reads 10 µA more, which its own voltage divider
+/// takes. DIO0 rises with each, and what it did from 400 to 500 ms was lost.
+fn a_second_of_a_node() -> Vec<Message> {
+    let shape = Shape {
+        seed: 1,
+        rate: 1000,
+        first_sequence: 1,
+        dio_mask: 0b0101,
+        messages: 0,
+        end: true,
+    };
+    let ms = |t: u64| t * 1_000_000;
+    let mut edges = vec![(20, 0b100)];
+    for rise in [50, 150, 250, 350, 550, 650, 752, 850, 950] {
+        edges.extend([(rise, 0b101), (rise + 10, 0b100)]);
+    }
+    let mut out = vec![Message::Header(header(shape))];
+    for first in (0..1000u64).step_by(50) {
+        let within = |t: u64| first <= t && t < first + 50;
+        let now: Vec<Edge> = edges
+            .iter()
+            .filter(|(t, _)| within(*t))
+            .map(|&(t, levels)| Edge {
+                time_ns: ms(t),
+                levels,
+            })
+            .collect();
+        if within(400) {
+            out.push(Message::DioLost(DioLost {
+                from_ns: ms(400),
+                to_ns: ms(500),
+                levels: 0b100,
+            }));
+        }
+        if !now.is_empty() {
+            out.push(Message::Edges(Edges::new(0, now)));
+        }
+        let pairs = (first..first + 50)
+            .map(|t| Pair {
+                voltage_code: 65535,
+                current_code: match t {
+                    650..680 => 65535,
+                    t if (t + 50) % 100 < 10 => 65535,
+                    _ => 13107,
+                },
+                low: true,
+                under_range: false,
+            })
+            .collect();
+        out.push(Message::Pairs(Pairs::new(
+            0,
+            first as u32 + 1,
+            ms(first),
+            pairs,
+        )));
+    }
+    out.push(Message::End(End {
+        reason: EndReason::Stopped,
+        last_sequence: 1000,
+        time_ns: None,
+    }));
+    out
+}
+
+#[test]
+fn a_summary_says_what_a_recording_holds() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let file = encode(&a_second_of_a_node());
+    let recording = Recording::open(std::sync::Arc::new(file), Cache::new(1 << 20)).unwrap();
+    let summary = Summary::of(&recording, &AtomicBool::new(false)).unwrap();
+    let near = |got: f64, want: f64| {
+        assert!((got / want - 1.0).abs() < 1e-3, "{got} for {want}");
+    };
+    near(summary.seconds, 1.0);
+    let energy = summary.energy.unwrap();
+    assert_eq!(energy.samples, 1000);
+    // The probe halves the voltage before it reads it.
+    near(energy.volts, 6.6);
+    // 120 of the 1000 awake.
+    near(energy.amps, 19.6e-6);
+    near(energy.peak_amps, 90e-6);
+    near(energy.joules, 6.6 * 19.6e-6);
+    near(energy.coulombs, 19.6e-6);
+    let cycle = energy.cycle.unwrap();
+    assert_eq!(cycle.wake_ups, 10);
+    near(cycle.asleep_amps, 10e-6);
+    near(cycle.awake_amps(), 90e-6);
+    near(cycle.every.unwrap(), 0.1);
+    near(cycle.awake, 0.012);
+    near(cycle.coulombs, 1.08e-6);
+    near(cycle.longest_at, 0.65);
+    near(cycle.longest, 0.03);
+    near(cycle.longest_coulombs, 2.7e-6);
+
+    let [moved, still] = summary.pins[..] else {
+        panic!("{:?}", summary.pins);
+    };
+    assert_eq!((moved.pin, moved.edges), (0, 19));
+    near(moved.unknown, 0.1);
+    near(moved.high, 110.0 / 900.0);
+    let period = moved.period.unwrap();
+    // The 200 ms across the loss are no period.
+    near(period.mean, 0.1);
+    near(period.shortest, 0.098);
+    near(period.longest, 0.102);
+    assert_eq!((still.pin, still.edges, still.period), (2, 0, None));
+    near(still.high, 1.0);
+}
+
+/// Long enough to be read in parts, which meet on an edge. The longest period ends there.
+#[test]
+fn a_summary_of_pins_alone() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let s = |t: f64| (t * 1e9) as u64;
+    let mut out = vec![Message::DioHeader(DioHeader {
+        clock_hz: CLOCK,
+        dio_mask: 0b10,
+        dio_levels: 0,
+        edge_resolution_ns: 11,
+    })];
+    for t in (1..25).filter(|&t| t != 9) {
+        let t = f64::from(t);
+        out.push(Message::Edges(Edges::new(
+            0,
+            [(t, 0b10), (t + 0.25, 0)]
+                .map(|(t, levels)| Edge {
+                    time_ns: s(t),
+                    levels,
+                })
+                .to_vec(),
+        )));
+    }
+    out.push(Message::End(End {
+        reason: EndReason::Stopped,
+        last_sequence: 0,
+        time_ns: Some(s(25.0)),
+    }));
+    let recording =
+        Recording::open(std::sync::Arc::new(encode(&out)), Cache::new(1 << 20)).unwrap();
+    let summary = Summary::of(&recording, &AtomicBool::new(false)).unwrap();
+    assert_eq!(summary.energy, None);
+    let [pin] = summary.pins[..] else {
+        panic!("{:?}", summary.pins);
+    };
+    assert_eq!((pin.pin, pin.edges), (1, 46));
+    assert!((pin.high - 5.75 / 25.0).abs() < 1e-6, "{pin:?}");
+    let period = pin.period.unwrap();
+    for (got, want) in [
+        (period.mean, 23.0 / 22.0),
+        (period.shortest, 1.0),
+        (period.longest, 2.0),
+    ] {
+        assert!((got - want).abs() < 1e-6, "{period:?}");
+    }
+}
+
+#[test]
+fn a_summary_refuses_a_recording_without_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cut.tickwave");
+    let file = encode(&a_second_of_a_node());
+    std::fs::write(&path, &file[..file.len() / 2]).unwrap();
+    let read = Summary::read(&path, &AtomicBool::new(false));
+    assert!(matches!(read, Err(Error::CutOff(_))), "{read:?}");
+}
