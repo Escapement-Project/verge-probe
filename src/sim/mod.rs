@@ -764,6 +764,10 @@ pub const SCENARIOS: &[(&str, &str)] = &[
         "one MCU-Link Pro running a current Verge image, its target supply on, capturing energy at 1,000 pairs a second for 10 s",
     ),
     (
+        "ours-pro-energy-debugger",
+        "as ours-pro-energy, its CMSIS-DAP held by another program as a debugger would",
+    ),
+    (
         "ours-pro-energy-failed",
         "as ours-pro-energy, its capture stopped by an acquisition fault at 10 s",
     ),
@@ -1136,9 +1140,10 @@ impl SimBus {
                 bus.set_board(unit, crate::dap::Ours::BOARD_MCU_LINK_PRO);
                 bus.set_aux_busy(unit, true);
             }
-            "ours-pro-energy" => {
+            "ours-pro-energy" | "ours-pro-energy-debugger" => {
                 let unit = bus.add_ours("26ea505");
                 bus.set_board(unit, crate::dap::Ours::BOARD_MCU_LINK_PRO);
+                bus.set_busy(unit, name == "ours-pro-energy-debugger");
                 bus.start_energy(unit, 1000, Duration::from_secs(10));
             }
             "ours-pro-energy-failed" => {
