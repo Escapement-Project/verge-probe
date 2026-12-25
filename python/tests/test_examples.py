@@ -1,3 +1,4 @@
+import re
 import runpy
 import signal
 import threading
@@ -30,4 +31,6 @@ def test_live(verge, capsys):
     with pytest.raises(KeyboardInterrupt):
         runpy.run_path(str(EXAMPLES / "live.py"))
     lines = capsys.readouterr().out.splitlines()
-    assert lines == ["   517.7 uA, at most 4997.4"] * 2
+    assert len(lines) == 2
+    # A chunk holds all that has come by then, so its average varies.
+    assert all(re.fullmatch(r" +[56]\d\d\.\d uA, at most 4997\.4", line) for line in lines), lines

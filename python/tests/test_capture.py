@@ -269,7 +269,8 @@ def test_other_threads_run_while_one_waits(verge, slow_pro):
         probe.record(0.5)
         done.set()
     thread.join()
-    assert ticks > 25
+    # One or two if they did not. macOS makes each of its sleeps several times longer.
+    assert ticks > 5
 
 
 def test_a_dropped_probe_stops_its_capture(verge, slow_pro):
