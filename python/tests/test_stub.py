@@ -5,6 +5,7 @@ import ast
 import inspect
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -74,7 +75,9 @@ def test_the_stub_says_what_the_module_does(verge):
 def test_the_examples_fit_the_stub():
     packages = Path(np.__file__).parents[1]
     done = subprocess.run(
+        # The Python these packages are for, rather than the oldest pyproject.toml allows.
         ["ty", "check", str(PACKAGE / "examples")]
+        + ["--python-version", f"{sys.version_info.major}.{sys.version_info.minor}"]
         + ["--extra-search-path", str(PACKAGE), "--extra-search-path", str(packages)],
         capture_output=True,
         text=True,

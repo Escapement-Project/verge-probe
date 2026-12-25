@@ -17,9 +17,9 @@ def test_nightly(verge, monkeypatch, tmp_path, capsys):
     # The simulated board draws 518 uA on average.
     with pytest.raises(SystemExit, match="FAIL: the limit is 250 uA"):
         runpy.run_path(str(EXAMPLES / "nightly.py"))
-    assert capsys.readouterr().out == ("average 517.7 uA, asleep 20.0 uA, 300 wake-ups, 0 lost\n")
-    [file] = tmp_path.glob("night-*.csv")
-    assert len(file.read_text().splitlines()) >= 750_001
+    assert capsys.readouterr().out == "average 517.8 uA, asleep 20.0 uA, 299 wake-ups\n"
+    [file] = tmp_path.glob("night-*.tickwave")
+    assert verge.summary(file).samples >= 750_000
 
 
 def test_live(verge, capsys):

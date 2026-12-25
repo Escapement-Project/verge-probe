@@ -14,6 +14,7 @@ use escapement_verge_probe::stream::{
     Converter, CurrentRange, End, EndReason, EnergyStream, Header, Message, Pairs, Reader,
     ReaderError, skipped,
 };
+use escapement_verge_probe::tickwave::UNPOWERED_VOLTS;
 use escapement_verge_probe::verge_aux::AuxLink;
 use pyo3::prelude::*;
 
@@ -27,6 +28,8 @@ const MAX_RATE: u32 = 100_000;
 /// What a capture was asked for.
 pub struct Request {
     stream: EnergyStream,
+    /// Whether to end a capture that runs already.
+    replace: bool,
     /// How long it is to run, or until it is stopped.
     seconds: Option<f64>,
     file: Option<(PathBuf, Format)>,
@@ -39,8 +42,14 @@ impl Request {
         range: &str,
         path: Option<PathBuf>,
         join: bool,
+        replace: bool,
     ) -> Result<Request, Failure> {
         let wrong = |message| Err(Failure::new(Kind::Argument, message));
+        if join && replace {
+            return wrong(
+                "join follows a running capture and replace ends it: pass one".to_owned(),
+            );
+        }
         let rate = match u32::try_from(rate) {
             Ok(rate @ 1..=MAX_RATE) => rate,
             _ => {
@@ -65,6 +74,7 @@ impl Request {
         };
         Ok(Request {
             stream: EnergyStream::new(rate).ranges(ranges).join(join),
+            replace,
             seconds,
             file,
         })
@@ -130,7 +140,11 @@ pub struct Running {
 /// included.
 struct Stream {
     converter: Converter,
-    start_ns: u64,
+    header: Header,
+    /// When the next sample is due, in ns as the probe counts them.
+    due_ns: u64,
+    /// The highest voltage so far, once there is a sample.
+    peak_millivolts: Option<u32>,
     next_sequence: u32,
     next: u64,
     /// How many samples were asked for.
@@ -141,7 +155,9 @@ impl Stream {
     fn begin(header: &Header, seconds: Option<f64>) -> Stream {
         Stream {
             converter: Converter::new(header),
-            start_ns: header.start_ns(),
+            header: header.clone(),
+            due_ns: header.start_ns(),
+            peak_millivolts: None,
             next_sequence: header.first_sequence,
             next: 0,
             wanted: seconds.map(|seconds| ((seconds * header.rate()).round() as u64).max(1)),
@@ -161,9 +177,24 @@ impl Stream {
         self.next.min(end) - from.min(end)
     }
 
+    /// Seconds into the capture, from the probe's time.
+    fn seconds(&self, time_ns: u64) -> f64 {
+        time_ns.saturating_sub(self.header.start_ns()) as f64 / 1e9
+    }
+
+    /// The stretch the last `lost` samples were due in. It ends at `resumes_ns`, or where the last
+    /// of them would have.
+    fn gap(&self, lost: u64, resumes_ns: Option<u64>) -> Option<(f64, f64)> {
+        let end_ns = resumes_ns.unwrap_or_else(|| self.due_ns + self.header.pair_offset_ns(lost));
+        (lost > 0).then(|| (self.seconds(self.due_ns), self.seconds(end_ns)))
+    }
+
     fn pairs(&mut self, pairs: &Pairs) -> Columns {
         let before = self.next;
         let lost = self.skip_to(pairs.first_sequence);
+        let within = self.wanted.is_none_or(|wanted| self.next < wanted);
+        let gap = self.gap(lost, within.then_some(pairs.time_ns));
+        self.due_ns = pairs.time_of(pairs.pairs.len(), &self.header);
         if self.next > before
             && let Some(pair) = pairs.pairs.first()
         {
@@ -173,19 +204,22 @@ impl Stream {
         let count = pairs.pairs.len() as u32;
         self.next += u64::from(count);
         self.next_sequence = self.next_sequence.wrapping_add(count);
-        self.converted(lost)
+        self.converted(lost, gap)
     }
 
     fn end(&mut self, end: &End) -> Columns {
         let lost = self.skip_to(end.last_sequence.wrapping_add(1));
+        let gap = self.gap(lost, None);
         self.converter.end();
-        self.converted(lost)
+        self.converted(lost, gap)
     }
 
     /// The samples the converter has finished with, less any past those asked for.
-    fn converted(&mut self, lost: u64) -> Columns {
+    fn converted(&mut self, lost: u64, gap: Option<(f64, f64)>) -> Columns {
+        let start_ns = self.header.start_ns();
         let mut columns = Columns {
             lost,
+            gaps: gap.into_iter().collect(),
             ..Columns::default()
         };
         for sample in self.converter.drain_samples() {
@@ -193,9 +227,10 @@ impl Stream {
             if self.wanted.is_some_and(|wanted| index >= wanted) {
                 continue;
             }
+            self.peak_millivolts = self.peak_millivolts.max(Some(sample.millivolts));
             columns
                 .time
-                .push(sample.time_ns.saturating_sub(self.start_ns) as f64 / 1e9);
+                .push(sample.time_ns.saturating_sub(start_ns) as f64 / 1e9);
             columns.voltage.push(f64::from(sample.millivolts) / 1e3);
             columns.current.push(f64::from(sample.nanoamps) / 1e9);
             columns.high_range.push(sample.range == CurrentRange::High);
@@ -220,7 +255,9 @@ impl Running {
     ) -> ControlFlow<(), bool> {
         let outcome = match self.advance(reader, name, timeout) {
             Ok(None) => return ControlFlow::Continue(false),
-            Ok(Some(Message::End(end))) => self.judge(end, name),
+            Ok(Some(Message::End(end))) => self
+                .judge(end, name)
+                .and_then(|()| self.powered(reader, name)),
             Ok(Some(_)) => return ControlFlow::Continue(true),
             Err(failure) => {
                 // The failure is the news. An abandoned stream that cannot be ended either is not.
@@ -300,6 +337,25 @@ impl Running {
             format!("{name}: {reason} after {after:.3} s"),
         ))
     }
+
+    /// Refuses a capture of a board nothing powered: its 0 A would pass for a very low current.
+    fn powered<L: AuxLink>(&self, reader: &mut Reader<L>, name: &str) -> Result<(), Failure> {
+        let peak = self
+            .stream
+            .as_ref()
+            .and_then(|stream| stream.peak_millivolts);
+        if peak.is_none_or(|peak| f64::from(peak) / 1e3 >= UNPOWERED_VOLTS) {
+            return Ok(());
+        }
+        let reason = match reader.control().read_target_power() {
+            Ok(false) => "The Pro's own supply is off: power_on() turns it on",
+            _ => "Nothing powers the board through J9",
+        };
+        Err(Failure::new(
+            Kind::NotPowered,
+            format!("{name}: it read 0 V from start to end. {reason}"),
+        ))
+    }
 }
 
 impl Drop for Running {
@@ -346,13 +402,26 @@ impl Capture {
         };
         let shared = Arc::clone(&capture.shared);
         connection.call(py, move |worker| {
-            worker.control(Feature::Energy)?;
+            let mut control = worker.control(Feature::Energy)?;
+            let status = control
+                .energy_capture_status()
+                .map_err(|error| Failure::command(&worker.name, &error))?;
+            let ours = worker.capture.is_some();
+            if status.running && !(ours || request.stream.join || request.replace) {
+                return Err(Failure::new(
+                    Kind::Capture,
+                    format!(
+                        "{}: a capture is running already. join=True follows it, and replace=True ends it and loses its energy total",
+                        worker.name
+                    ),
+                ));
+            }
             worker
                 .reader
                 .start_energy(&request.stream)
                 .map_err(|error| match error {
                     ReaderError::Busy => Failure::new(
-                        Kind::Other,
+                        Kind::Capture,
                         format!("{}: a capture is running already", worker.name),
                     ),
                     error => Failure::from_error(&worker.name, Kind::Capture, &error),

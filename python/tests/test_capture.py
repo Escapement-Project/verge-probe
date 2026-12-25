@@ -13,6 +13,14 @@ STOP = "AUX 900b"
 
 
 @pytest.fixture
+def pro(verge, pro):
+    """The same, with its supply on."""
+    with verge.open() as probe:
+        probe.power_on()
+    return pro
+
+
+@pytest.fixture
 def slow_pro(verge):
     """An MCU-Link Pro in real time, its supply on."""
     bench = verge.SimulatedBench("ours-pro", pace=1.0)
@@ -23,7 +31,6 @@ def slow_pro(verge):
 
 def test_a_recording_is_as_long_as_asked(verge, pro):
     with verge.open() as probe:
-        probe.power_on()
         samples = probe.record(1.5, rate=10_000)
     assert (len(samples), samples.rate, samples.lost) == (15_000, 10_000.0, 0)
     assert np.allclose(np.diff(samples.time), 1e-4)
@@ -38,7 +45,6 @@ def test_a_recording_is_as_long_as_asked(verge, pro):
 @pytest.mark.parametrize("ranges", ["auto", "high"])
 def test_the_arrays_hold_what_the_librarys_csv_does(verge, pro, tmp_path, ranges):
     with verge.open() as probe:
-        probe.power_on()
         samples = probe.record(0.5, range=ranges, path=tmp_path / "run.csv")
     with open(tmp_path / "run.csv") as file:
         rows = list(csv.DictReader(file))[: len(samples)]
@@ -68,8 +74,10 @@ def test_lost_samples_are_counted_where_they_were(verge, slow_pro):
         samples = probe.record(1, rate=100_000)
     assert samples.lost > 20_000
     assert len(samples) + samples.lost == 100_000
-    gaps = np.round(np.diff(samples.time) * 100_000) - 1
-    assert gaps.sum() == samples.lost
+    jumps = np.flatnonzero(np.diff(samples.time) > 1.5e-5)
+    before, after = samples.time[jumps] + 1e-5, samples.time[jumps + 1]
+    assert np.allclose(samples.gaps, np.column_stack([before, after]))
+    assert sum(end - start for start, end in samples.gaps) * 100_000 == pytest.approx(samples.lost)
 
 
 def test_only_samples_asked_for_count_as_lost(verge, slow_pro):
@@ -78,6 +86,14 @@ def test_only_samples_asked_for_count_as_lost(verge, slow_pro):
         samples = probe.record(1, rate=100_000)
     assert samples.time[-1] < 0.9
     assert len(samples) + samples.lost == 100_000
+    [(start, end)] = samples.gaps
+    assert start == pytest.approx(samples.time[-1] + 1e-5)
+    assert end == pytest.approx(1)
+
+
+def test_a_capture_without_gaps_says_so(verge, pro):
+    with verge.open() as probe:
+        assert probe.record(0.1).gaps == []
 
 
 def test_a_capture_runs_beside_other_work_until_it_is_stopped(verge, slow_pro):
@@ -94,6 +110,7 @@ def test_a_capture_runs_beside_other_work_until_it_is_stopped(verge, slow_pro):
         assert 0.2 < off[0] < 0.5
         assert len(capture.read()) == 0
         # The probe takes the next one.
+        probe.power_on()
         assert len(probe.record(0.1)) == 2500
 
 
@@ -213,6 +230,7 @@ def test_ctrl_c_ends_a_script(module_path):
         sys.path.insert(0, {str(module_path)!r})
         import escapement_verge_probe as verge
         bench = verge.SimulatedBench("ours-pro", pace=1.0)
+        verge.open().power_on()
         try:
             with verge.open() as probe, probe.capture() as capture:
                 print("ready", flush=True)
@@ -290,16 +308,55 @@ def test_a_script_that_forgets_to_stop_still_finishes_its_file(module_path, tmp_
 
 def test_one_capture_at_a_time(verge, slow_pro):
     with verge.open() as probe, probe.capture() as capture:
-        with pytest.raises(verge.VergeError, match="CJ3E7A91C2: a capture is running already"):
-            probe.record(1)
+        for how in ({}, {"join": True}, {"replace": True}):
+            with pytest.raises(
+                verge.CaptureFailed, match="CJ3E7A91C2: a capture is running already$"
+            ):
+                probe.record(1, **how)
         assert capture.running
 
 
-def test_a_capture_left_running_is_replaced(verge):
+def test_a_capture_left_running_is_not_ended_unasked(verge):
     bench = verge.SimulatedBench("ours-pro-energy")
     with verge.open() as probe:
-        assert probe.record(1).rate == 25_000
-    assert STOP in bench.log[-1]
+        with pytest.raises(
+            verge.CaptureFailed, match="join=True follows it, and replace=True ends"
+        ):
+            probe.record(1)
+        assert probe.record(1, join=True).rate == 1000
+        assert not any(STOP in line for line in bench.log)
+        with pytest.raises(ValueError, match="pass one"):
+            probe.record(1, join=True, replace=True)
+
+
+def test_a_capture_left_running_is_replaced_when_told(verge):
+    bench = verge.SimulatedBench("ours-pro-energy")
+    with verge.open() as probe:
+        probe.power_on()
+        assert probe.record(1, replace=True).rate == 25_000
+        assert STOP in bench.log[-1]
+        # With none running, there is nothing to replace.
+        assert probe.record(1, replace=True).rate == 25_000
+
+
+def test_a_board_without_power_is_no_low_current(verge, tmp_path):
+    verge.SimulatedBench("ours-pro")
+    supply_off = "CJ3E7A91C2: it read 0 V from start to end. The Pro's own supply is off"
+    with verge.open() as probe:
+        with pytest.raises(verge.NotPowered, match=supply_off):
+            probe.record(1, path=tmp_path / "run.csv")
+        assert (tmp_path / "run.csv").exists()
+        with pytest.raises(verge.NotPowered), probe.capture() as capture:
+            pass
+        samples = capture.read()
+        assert len(samples) > 0
+        assert samples.voltage.max() < 0.1
+        # A board that had power for a part of it was measured.
+        with probe.capture() as capture:
+            while not len(capture.read()):
+                pass
+            probe.power_on()
+            next(iter(capture.chunks(0.5)))
 
 
 def test_a_capture_left_running_is_joined(verge):

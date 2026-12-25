@@ -9,6 +9,7 @@ mod probe;
 mod samples;
 #[cfg(feature = "simulate")]
 mod simulate;
+mod summary;
 
 /// Use an MCU-Link probe that runs Verge from Python: find it, switch a Pro's supply, use its DIO
 /// pins, and record what a board draws.
@@ -25,8 +26,8 @@ mod escapement_verge_probe {
     use crate::capture::{Capture, Chunks};
     #[pymodule_export]
     use crate::errors::{
-        CaptureFailed, MultipleProbes, NotSupported, ProbeBusy, ProbeDisconnected, ProbeNotFound,
-        VergeError,
+        CaptureFailed, MultipleProbes, NotPowered, NotSupported, ProbeBusy, ProbeDisconnected,
+        ProbeNotFound, VergeError,
     };
     #[pymodule_export]
     use crate::probe::{Pins, Probe, ProbeInfo, open, probes};
@@ -35,4 +36,6 @@ mod escapement_verge_probe {
     #[cfg(feature = "simulate")]
     #[pymodule_export]
     use crate::simulate::SimulatedBench;
+    #[pymodule_export]
+    use crate::summary::{Summary, WakeUps, summary};
 }

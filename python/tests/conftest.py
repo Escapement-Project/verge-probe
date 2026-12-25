@@ -58,5 +58,5 @@ def verge(module_path):
 
 @pytest.fixture
 def pro(verge):
-    """An MCU-Link Pro that runs as fast as the computer can."""
+    """An MCU-Link Pro that runs as fast as the computer can, its supply off."""
     return verge.SimulatedBench("ours-pro")

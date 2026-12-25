@@ -252,7 +252,8 @@ impl Probe {
     /// samples, only the file at `path`. Use `capture` to keep them, or to do something else
     /// meanwhile. See `capture` for the other arguments. The file can run a few milliseconds past
     /// `seconds`, until the probe has stopped.
-    #[pyo3(signature = (seconds, *, rate = 25_000, range = "auto", path = None, join = false))]
+    #[pyo3(signature = (seconds, *, rate = 25_000, range = "auto", path = None, join = false, replace = false))]
+    #[expect(clippy::too_many_arguments, reason = "Python names each one it passes")]
     fn record(
         &self,
         py: Python<'_>,
@@ -261,9 +262,10 @@ impl Probe {
         range: &str,
         path: Option<PathBuf>,
         join: bool,
+        replace: bool,
     ) -> PyResult<Samples> {
         let seconds = positive("seconds", seconds)?;
-        let request = Request::new(Some(seconds), rate, range, path, join)?;
+        let request = Request::new(Some(seconds), rate, range, path, join, replace)?;
         Capture::start(py, &self.connection, request)?.finish(py)
     }
 
@@ -284,12 +286,16 @@ impl Probe {
     /// `path` also writes the capture to a new file. Its ending picks the format: .tickwave, .csv, or
     /// .sr for PulseView.
     ///
-    /// A capture somebody left running in the probe is replaced, and its energy total is lost. With
-    /// `join=True` this follows it instead, at the rate and range it has, and leaves it running.
+    /// If the probe runs a capture already, this raises `CaptureFailed`. `join=True` follows that
+    /// capture, at the rate and range it has, and leaves it running. `replace=True` ends it and starts
+    /// a new one, which loses the old one's energy total.
+    ///
+    /// A capture that read 0 V from start to end raises `NotPowered` as it stops: nothing powered the
+    /// board, so its current says nothing. `read` still gives the samples.
     ///
     /// If the current jumper, J18, has moved since the last capture, the probe calibrates first. That
     /// cuts your board's power for about 0.2 seconds.
-    #[pyo3(signature = (*, rate = 25_000, range = "auto", path = None, join = false))]
+    #[pyo3(signature = (*, rate = 25_000, range = "auto", path = None, join = false, replace = false))]
     fn capture(
         &self,
         py: Python<'_>,
@@ -297,8 +303,9 @@ impl Probe {
         range: &str,
         path: Option<PathBuf>,
         join: bool,
+        replace: bool,
     ) -> PyResult<Capture> {
-        let request = Request::new(None, rate, range, path, join)?;
+        let request = Request::new(None, rate, range, path, join, replace)?;
         Capture::start(py, &self.connection, request)
     }
 

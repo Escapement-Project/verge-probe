@@ -30,6 +30,12 @@ def open(serial: str | None = None) -> Probe:
     Until you close it, no other program can record through the probe. A debugger can use it
     meanwhile."""
 
+def summary(recording: str | os.PathLike[str] | bytes) -> Summary:
+    """Sum up a recording: what the board drew on average, its energy, and its wake-ups.
+
+    `recording` is the path of a .tickwave file, or the bytes of one. A recording whose voltage is
+    0 V from start to end raises `NotPowered`."""
+
 @final
 class ProbeInfo:
     """What an attached probe is and runs, as it was when it was looked for."""
@@ -109,6 +115,7 @@ class Probe:
         range: Literal["auto", "high"] = "auto",
         path: str | os.PathLike[str] | None = None,
         join: bool = False,
+        replace: bool = False,
     ) -> Samples:
         """Record what the board draws for `seconds`, and return the samples.
 
@@ -124,6 +131,7 @@ class Probe:
         range: Literal["auto", "high"] = "auto",
         path: str | os.PathLike[str] | None = None,
         join: bool = False,
+        replace: bool = False,
     ) -> Capture:
         """Start measuring what the board draws, and return the capture while it runs.
 
@@ -142,8 +150,12 @@ class Probe:
         `path` also writes the capture to a new file. Its ending picks the format: .tickwave, .csv, or
         .sr for PulseView.
 
-        A capture somebody left running in the probe is replaced, and its energy total is lost. With
-        `join=True` this follows it instead, at the rate and range it has, and leaves it running.
+        If the probe runs a capture already, this raises `CaptureFailed`. `join=True` follows that
+        capture, at the rate and range it has, and leaves it running. `replace=True` ends it and starts
+        a new one, which loses the old one's energy total.
+
+        A capture that read 0 V from start to end raises `NotPowered` as it stops: nothing powered the
+        board, so its current says nothing. `read` still gives the samples.
 
         If the current jumper, J18, has moved since the last capture, the probe calibrates first. That
         cuts your board's power for about 0.2 seconds."""
@@ -225,7 +237,8 @@ class Samples:
 
     @property
     def time(self) -> NDArray[np.float64]:
-        """When each sample was taken, in seconds since the recording started."""
+        """When each sample was taken, in seconds since the recording started. In a .tickwave file of
+        it, that is the time since the file's first tick."""
 
     @property
     def voltage(self) -> NDArray[np.float64]:
@@ -252,7 +265,87 @@ class Samples:
         """How many samples are missing because the computer didn't read them in time. `time` jumps
         where they were."""
 
+    @property
+    def gaps(self) -> list[tuple[float, float]]:
+        """Where the missing samples were: the start and end of each stretch without them, in seconds."""
+
     def __len__(self) -> int: ...
+
+@final
+class Summary:
+    """What a board drew over a whole recording."""
+
+    @property
+    def seconds(self) -> float:
+        """How long the recording is."""
+
+    @property
+    def samples(self) -> int:
+        """How many samples it holds."""
+
+    @property
+    def unmeasured(self) -> float:
+        """How many of its seconds no sample covers. The other figures leave them out."""
+
+    @property
+    def voltage(self) -> float:
+        """The average supply voltage, in volts."""
+
+    @property
+    def current(self) -> float:
+        """The average current, in amps."""
+
+    @property
+    def peak_current(self) -> float:
+        """The highest current, in amps."""
+
+    @property
+    def power(self) -> float:
+        """The average power, in watts."""
+
+    @property
+    def energy(self) -> float:
+        """The energy the board used, in joules."""
+
+    @property
+    def charge(self) -> float:
+        """The charge the board used, in coulombs."""
+
+    @property
+    def wake_ups(self) -> WakeUps | None:
+        """The board's wake-ups. None for a board that never slept, or never woke."""
+
+@final
+class WakeUps:
+    """How a board that sleeps and wakes spent its time.
+
+    A wake-up starts when the current rises above the recording's average. It ends when the current
+    has fallen halfway from that average to what the board draws asleep."""
+
+    @property
+    def count(self) -> int:
+        """How many wake-ups there were."""
+
+    @property
+    def every(self) -> float | None:
+        """The average time from one wake-up's start to the next one's, in seconds. None if there was
+        only one."""
+
+    @property
+    def seconds(self) -> float:
+        """How long a wake-up took on average, in seconds."""
+
+    @property
+    def awake_current(self) -> float:
+        """The average current during a wake-up, in amps."""
+
+    @property
+    def asleep_current(self) -> float:
+        """The average current between wake-ups, in amps."""
+
+    @property
+    def charge(self) -> float:
+        """The charge a wake-up used on average, in coulombs."""
 
 class VergeError(Exception):
     """A probe could not do what was asked. The message names the probe and the reason."""
@@ -274,3 +367,6 @@ class NotSupported(VergeError):
 
 class CaptureFailed(VergeError):
     """A capture could not start, or it ended before it was told to."""
+
+class NotPowered(VergeError):
+    """The voltage was 0 V from start to end, so the current says nothing about the board."""

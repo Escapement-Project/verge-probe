@@ -12,6 +12,8 @@ pub struct Columns {
     pub high_range: Vec<bool>,
     pub under_range: Vec<bool>,
     pub lost: u64,
+    /// Where the lost ones were, in seconds.
+    pub gaps: Vec<(f64, f64)>,
 }
 
 /// Samples waiting for Python, in blocks. One growing `Vec` would now and then copy a long
@@ -21,6 +23,7 @@ pub struct Queue {
     blocks: Vec<Columns>,
     length: usize,
     lost: u64,
+    gaps: Vec<(f64, f64)>,
 }
 
 impl Queue {
@@ -33,6 +36,7 @@ impl Queue {
     pub fn push(&mut self, mut more: Columns) {
         self.length += more.time.len();
         self.lost += more.lost;
+        self.gaps.append(&mut more.gaps);
         match self.blocks.last_mut() {
             Some(last) if last.time.len() < Self::BLOCK => {
                 last.time.append(&mut more.time);
@@ -54,6 +58,7 @@ impl Queue {
             high_range: self.column(|block| &mut block.high_range),
             under_range: self.column(|block| &mut block.under_range),
             lost: self.lost,
+            gaps: self.gaps,
         }
     }
 
@@ -75,7 +80,8 @@ impl Queue {
 /// The arrays are all as long as `len()` of this, and index `i` in each is the same sample.
 #[pyclass(frozen, get_all, module = "escapement_verge_probe")]
 pub struct Samples {
-    /// When each sample was taken, in seconds since the recording started.
+    /// When each sample was taken, in seconds since the recording started. In a .tickwave file of
+    /// it, that is the time since the file's first tick.
     time: Py<PyArray1<f64>>,
     /// The board's supply voltage, in volts.
     voltage: Py<PyArray1<f64>>,
@@ -90,6 +96,8 @@ pub struct Samples {
     /// How many samples are missing because the computer didn't read them in time. `time` jumps
     /// where they were.
     lost: u64,
+    /// Where the missing samples were: the start and end of each stretch without them, in seconds.
+    gaps: Vec<(f64, f64)>,
 }
 
 impl Samples {
@@ -103,6 +111,7 @@ impl Samples {
             under_range: PyArray1::from_vec(py, columns.under_range).unbind(),
             rate,
             lost: columns.lost,
+            gaps: columns.gaps,
         }
     }
 }

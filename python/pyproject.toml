@@ -7,6 +7,7 @@ name = "escapement-verge-probe"
 description = "Use an MCU-Link probe that runs Verge: its supply, its pins, and what a board draws"
 license = "Apache-2.0"
 # The oldest Python that still gets fixes. The wheel's pyo3 feature, abi3-py311, says the same.
+# A free-threaded Python can't load the wheel: it needs one of its own.
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.23.2"]
 dynamic = ["version"]

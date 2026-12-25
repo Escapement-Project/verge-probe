@@ -56,6 +56,12 @@ create_exception!(
     VergeError,
     "A capture could not start, or it ended before it was told to."
 );
+create_exception!(
+    escapement_verge_probe,
+    NotPowered,
+    VergeError,
+    "The voltage was 0 V from start to end, so the current says nothing about the board."
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -65,6 +71,7 @@ pub enum Kind {
     Disconnected,
     NotSupported,
     Capture,
+    NotPowered,
     /// An argument the caller can correct.
     Argument,
     File(io::ErrorKind),
@@ -104,6 +111,12 @@ impl Failure {
             message = format!("{name}: {message}");
         }
         Failure { kind, message }
+    }
+
+    /// The same, with what to do about it after its message.
+    pub fn advise(mut self, advice: &str) -> Failure {
+        self.message.push_str(advice);
+        self
     }
 
     pub fn command<E: Error + 'static>(name: &str, error: &CommandError<E>) -> Failure {
@@ -173,6 +186,7 @@ impl From<Failure> for PyErr {
             Kind::Disconnected => ProbeDisconnected::new_err(message),
             Kind::NotSupported => NotSupported::new_err(message),
             Kind::Capture => CaptureFailed::new_err(message),
+            Kind::NotPowered => NotPowered::new_err(message),
             Kind::Argument => PyValueError::new_err(message),
             Kind::File(kind) => io::Error::new(kind, message).into(),
             Kind::Other => VergeError::new_err(message),
