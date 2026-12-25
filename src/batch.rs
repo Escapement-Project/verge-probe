@@ -535,8 +535,9 @@ pub struct RecordWriter<W: std::io::Write> {
 struct List {
     /// The file has its header already.
     begun: bool,
-    /// The serials listed so far. A finished probe plugged in again is not listed twice.
-    listed: HashSet<String>,
+    /// The firmware each serial was last listed with. A finished probe plugged in again is not
+    /// listed twice, and one that got another version since is.
+    listed: HashMap<String, Option<String>>,
 }
 
 impl RecordWriter<std::io::BufWriter<std::fs::File>> {
@@ -567,7 +568,8 @@ impl<W: std::io::Write> RecordWriter<W> {
         Self { writer, list: None }
     }
 
-    /// Writes CSV: a header, then one line for each probe that is updated or was up to date.
+    /// Writes CSV: a header, then one line for each probe that is updated or was up to date, and
+    /// another where it gets a different version later.
     pub fn list(writer: W) -> Self {
         Self {
             writer,
@@ -592,10 +594,11 @@ impl<W: std::io::Write> RecordWriter<W> {
                     record.firmware_after = Some(record.firmware_before.clone());
                 }
                 record.seconds = record.seconds.map(|s| (s * 1000.0).round() / 1000.0);
-                if let Some(serial) = &record.serial_after
-                    && !list.listed.insert(serial.clone())
-                {
-                    return Ok(());
+                if let Some(serial) = &record.serial_after {
+                    let runs = record.firmware_after.clone();
+                    if list.listed.insert(serial.clone(), runs.clone()) == Some(runs) {
+                        return Ok(());
+                    }
                 }
                 let mut line = csv::WriterBuilder::new()
                     .has_headers(!list.begun)
@@ -659,14 +662,14 @@ fn port(device: &UsbDevice) -> String {
         .unwrap_or_else(|| format!("device {}", device.instance))
 }
 
-fn runs_ours(unit: &Unit) -> bool {
-    matches!(
-        unit.state,
+fn ours(unit: &Unit) -> Option<&dap::Ours> {
+    match &unit.state {
         State::Probe {
-            firmware: Firmware::Ours(_),
+            firmware: Firmware::Ours(ours),
             ..
-        }
-    )
+        } => Some(ours),
+        _ => None,
+    }
 }
 
 /// The units [`Batch::blink`] lights.
@@ -993,12 +996,25 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
         let serial = unit.serial()?;
         self.met
             .iter()
-            .position(|met| met.serials.iter().any(|s| s == serial))
+            .position(|met| met.serials.iter().any(|s| detect::same_chip(s, serial)))
     }
 
-    /// A file carries no version to tell its image by, so with a file any build of ours may be it.
+    /// Whether `unit` may run the batch's file. The file's bytes hold the version its firmware
+    /// reports, but not where, so they only tell what it is not.
     fn may_run_the_file(&self, unit: &Unit) -> bool {
-        self.armed.version == ImageVersion::Unknown && runs_ours(unit)
+        self.armed.version == ImageVersion::Unknown
+            && ours(unit).is_some_and(|ours| self.armed.image.mentions_version(&ours.firmware))
+    }
+
+    /// Whether `unit` reports another chip than the probe `index` did. Only Verge's serials come
+    /// from the chip and stay through an update.
+    fn another_chip(&self, unit: &Unit, index: usize) -> bool {
+        unit.serial().is_some_and(detect::is_verge_serial)
+            && self.met[index]
+                .serials
+                .iter()
+                .any(|serial| detect::is_verge_serial(serial))
+            && self.with_serial(unit) != Some(index)
     }
 
     /// The probes that are off the bus and stand with their jumper as `jumper` says, by index.
@@ -1021,8 +1037,9 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
     /// is as likely: in a batch that takes any probe in ISP mode, and after a failure, which can
     /// take a probe off the bus with nobody near it.
     ///
-    /// A flashed probe is known by its port when it comes back, since its serial is new and
-    /// another probe may run the image already.
+    /// A flashed probe that ran ours before keeps its serial. Any other has a new one, and is known
+    /// by its port. One that ran the same image before this batch and goes on that port first
+    /// cannot be told from it.
     fn jumper_tie(&self, at: &str, unit: &Unit, verdict: &Verdict) -> Option<(Tie, usize)> {
         let last_here = |of: &[usize]| of.iter().copied().find(|i| self.met[*i].port == at);
         let flashed = || last_here(&self.away(|j| j == Jumper::ToComeOff));
@@ -1042,7 +1059,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
         }
         match self.with_serial(unit) {
             Some(index) => (self.met[index].jumper == Jumper::ToComeOff).then_some(index),
-            None => flashed(),
+            None => flashed().filter(|&index| !self.another_chip(unit, index)),
         }
         .map(|index| (Tie::Off, index))
     }
@@ -1084,8 +1101,9 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
             return;
         };
         for met in &mut self.met {
-            met.before.retain(|(s, _)| s.as_deref() != Some(serial));
-            met.serials.retain(|s| s != serial);
+            met.before
+                .retain(|(s, _)| !s.as_deref().is_some_and(|s| detect::same_chip(s, serial)));
+            met.serials.retain(|s| !detect::same_chip(s, serial));
         }
         let met = &mut self.met[index];
         // What is left is what another probe reported.
@@ -1381,7 +1399,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                 self.met_at.insert(at.clone(), index);
                 let met = &mut self.met[index];
                 met.port.clone_from(&at);
-                met.ran_ours |= runs_ours(&unit);
+                met.ran_ours |= ours(&unit).is_some();
                 match (tie, verdict) {
                     (Some((Tie::Fitted, _)), _) => {
                         met.retry = RetryState::NotNeeded;
@@ -1558,9 +1576,11 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
                 }
                 Err(_) => {}
             }
-            // The old serial went with the old firmware: a probe that still reports it is another.
+            // NXP's serial went with its firmware: a probe that still reports it is another. One of
+            // ours stays, if the batch is sure whose it is.
             if unit.is_bootloader() && result.is_ok() {
-                met.serials.clear();
+                let sure = met.before.len() == 1;
+                met.serials.retain(|s| sure && detect::is_verge_serial(s));
             }
             met.jumper = match &result {
                 Ok(Outcome::Running(_)) => Jumper::None,

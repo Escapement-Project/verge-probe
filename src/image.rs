@@ -211,6 +211,18 @@ impl Image {
         ))
     }
 
+    /// Whether `version` stands in the image as a whole, so not v0.1.0 in v0.1.0-23-gdfe1837.
+    pub(crate) fn mentions_version(&self, version: &str) -> bool {
+        let goes_on = |byte: &u8| byte.is_ascii_alphanumeric() || b".+-_".contains(byte);
+        !version.is_empty()
+            && self.chunks.iter().any(|chunk| {
+                let texts = chunk.data.windows(version.len()).enumerate();
+                texts
+                    .filter(|(_, text)| *text == version.as_bytes())
+                    .any(|(at, text)| !chunk.data.get(at + text.len()).is_some_and(goes_on))
+            })
+    }
+
     fn contains(&self, address: u32) -> bool {
         self.chunks
             .iter()

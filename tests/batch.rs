@@ -635,6 +635,89 @@ fn with_a_file_a_probe_back_from_its_jumper_is_not_flashed_again() {
     assert_eq!(resets(&bus), 1);
 }
 
+/// With one cable, the next probe goes on the port of one whose jumper is still to come off. One
+/// that runs another build than the file's is a probe of its own.
+#[test]
+fn with_a_file_the_next_probe_on_the_port_is_not_the_one_flashed() {
+    for running in ["v0.1.0", "v0.3.0-4-g26ea505"] {
+        let bus = SimBus::default();
+        let armed = Armed {
+            name: "/images/verge.elf".into(),
+            version: ImageVersion::Unknown,
+            source: Source::File("/images/verge.elf".into()),
+            ..release()
+        };
+        let any = Filter {
+            ours: OursFilter::Any,
+            ..filter()
+        };
+        let (live, stop) = (Cancel::new(), Cancel::new());
+        let mut batch = Batch::arm(&bus, armed, any, Timing::default(), live, stop, None).unwrap();
+        let mut seen = Seen::default();
+        batch.step(&mut seen).unwrap();
+        let old = bus.plug_in_later(Duration::from_secs(1), stock("3.108"));
+        until_records(&mut batch, &bus, &mut seen, 1);
+        replug(&mut batch, &bus, &mut seen, old, true);
+        until_records(&mut batch, &bus, &mut seen, 2);
+        bus.unplug(old);
+        batch.step(&mut seen).unwrap();
+        let next = bus.plug_in_later(Duration::from_secs(1), ours(running));
+        bus.set_port(next, "1-1");
+        until_records(&mut batch, &bus, &mut seen, 3);
+        assert_eq!(resets(&bus), 2, "{running}: it was not flashed");
+        let line = &seen.records[2];
+        assert_eq!(line.result, Settled::Updated, "{running}");
+        assert!(line.firmware_before.contains(running), "{line:?}");
+        let undone = batch.undone();
+        assert_eq!(undone.len(), 1, "{running}: {undone:?}");
+        assert!(undone[0].contains("jumper still to come off"), "{undone:?}");
+    }
+}
+
+/// A probe that ran Verge before keeps its serial through its flash, so one with another serial is
+/// not taken for it, even on its port and up to date. v0.1 firmware wrote the serial with other
+/// letters in front.
+#[test]
+fn a_probe_that_ran_verge_is_known_by_its_serial_when_its_jumper_is_off() {
+    let bus = SimBus::default();
+    let mut batch = arm(&bus, filter(), None);
+    let mut seen = Seen::default();
+    batch.step(&mut seen).unwrap();
+    bus.set_boot_after_reset(Duration::from_secs(20));
+    let old = bus.plug_in_later(Duration::from_secs(1), ours("v0.1.0"));
+    bus.set_serials(old, "CJ11111111", "QK11111111111");
+    until_records(&mut batch, &bus, &mut seen, 1);
+    assert_eq!(seen.records[0].result, Settled::Failed);
+    let told = seen.records[0].reason.as_deref().unwrap();
+    assert!(told.contains("fit the ISP jumper"), "{told}");
+    bus.set_boot_after_reset(Duration::from_secs(1));
+    bus.unplug(old);
+    let lines = seen.records.len();
+    replug(&mut batch, &bus, &mut seen, old, true);
+    until_records(&mut batch, &bus, &mut seen, lines + 1);
+    assert_eq!(seen.records[lines].result, Settled::JumperFitted);
+
+    bus.unplug(old);
+    batch.step(&mut seen).unwrap();
+    let next = bus.plug_in_later(Duration::from_secs(1), ours("v0.3.0"));
+    bus.set_port(next, "1-1");
+    bus.set_serials(next, "EV22222222", "QK22222222222");
+    until_records(&mut batch, &bus, &mut seen, lines + 2);
+    assert_eq!(seen.records[lines + 1].result, Settled::Current);
+    assert_eq!(batch.undone().len(), 1, "{:?}", batch.undone());
+
+    bus.unplug(next);
+    bus.set_serials(old, "EV11111111", "QK11111111111");
+    replug(&mut batch, &bus, &mut seen, old, false);
+    until_records(&mut batch, &bus, &mut seen, lines + 3);
+    let back = &seen.records[lines + 2];
+    assert_eq!(back.result, Settled::Updated);
+    assert_eq!(back.serial_before.as_deref(), Some("CJ11111111"));
+    assert_eq!(batch.undone(), Vec::<String>::new());
+    let tally = batch.tally();
+    assert_eq!((tally.updated, tally.current), (1, 1), "{tally}");
+}
+
 /// With `--take isp` a stranger in ISP mode is expected, so a line claims no serial for one, and a
 /// probe told to fit its jumper is known by its port alone. It still counts once.
 #[test]
@@ -724,7 +807,10 @@ fn a_csv_record_lists_each_finished_probe_once() {
         time: "2026-10-24T00:00:00Z".into(),
         port: "1-1".into(),
         serial_before: Some(before.into()),
-        firmware_before: "NXP's firmware, version not reported".into(),
+        firmware_before: match result {
+            Settled::Current => "Verge, build v0.3.0".into(),
+            _ => "NXP's firmware, version not reported".into(),
+        },
         serial_after: after.map(str::to_owned),
         firmware_after: after.map(|_| "Verge, build v0.3.0".into()),
         image: after.map(|_| "release v0.3.0".into()),
@@ -740,6 +826,11 @@ fn a_csv_record_lists_each_finished_probe_once() {
         record(Settled::Failed, "QK2", None),
         record(Settled::Current, "EV1", None),
         record(Settled::Current, "EV3", None),
+        // The same probe, updated to a later version afterwards.
+        Record {
+            firmware_after: Some("Verge, build v0.4.0".into()),
+            ..record(Settled::Updated, "EV1", Some("EV1"))
+        },
     ] {
         writer.write(&record).unwrap();
     }
@@ -756,7 +847,8 @@ fn a_csv_record_lists_each_finished_probe_once() {
         [
             "time,port,serial_before,firmware_before,serial_after,firmware_after,image,result,reason,seconds",
             "2026-10-24T00:00:00Z,1-1,QK1,\"NXP's firmware, version not reported\",EV1,\"Verge, build v0.3.0\",release v0.3.0,updated,,4.7",
-            "2026-10-24T00:00:00Z,1-1,EV3,\"NXP's firmware, version not reported\",EV3,\"NXP's firmware, version not reported\",,current,,",
+            "2026-10-24T00:00:00Z,1-1,EV3,\"Verge, build v0.3.0\",EV3,\"Verge, build v0.3.0\",,current,,",
+            "2026-10-24T00:00:00Z,1-1,EV1,\"NXP's firmware, version not reported\",EV1,\"Verge, build v0.4.0\",release v0.3.0,updated,,4.7",
             "2026-10-24T00:00:00Z,1-1,QK4,\"NXP's firmware, version not reported\",EV4,\"Verge, build v0.3.0\",release v0.3.0,updated,,4.7",
         ],
         "{text}"
