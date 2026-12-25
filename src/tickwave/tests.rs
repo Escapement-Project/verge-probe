@@ -672,6 +672,8 @@ fn a_recording_still_being_written_is_not_repaired() {
         matches!(&refused, Err(Error::BeingWritten(at)) if *at == path),
         "{refused:?}"
     );
+    let read = Summary::read(&path, &AtomicBool::new(false));
+    assert!(matches!(read, Err(Error::BeingWritten(_))), "{read:?}");
     for message in rest {
         writer.ingest(message).unwrap();
     }
@@ -2293,6 +2295,42 @@ fn a_summary_says_what_a_recording_holds() {
     near(period.longest, 0.102);
     assert_eq!((still.pin, still.edges, still.period), (2, 0, None));
     near(still.high, 1.0);
+}
+
+/// What was lost has no figures: its time is not measured, the wake-up in it is not counted, and
+/// the time across it is no period. What comes after keeps its place.
+#[test]
+fn a_summary_leaves_out_what_was_lost() {
+    use escapement_tickwave_view::{Cache, Recording};
+    let mut messages = a_second_of_a_node();
+    messages.retain(|message| match message {
+        Message::Pairs(pairs) => !(401..=500).contains(&pairs.first_sequence),
+        _ => true,
+    });
+    let Some(Message::Pairs(first)) = messages.iter_mut().find(|m| matches!(m, Message::Pairs(_)))
+    else {
+        panic!("no samples");
+    };
+    for pair in &mut first.pairs {
+        pair.voltage_code = 32768;
+    }
+    let file = std::sync::Arc::new(encode(&messages));
+    let recording = Recording::open(file, Cache::new(1 << 20)).unwrap();
+    let energy = Summary::of(&recording, &AtomicBool::new(false))
+        .unwrap()
+        .energy
+        .unwrap();
+    let near = |got: f64, want: f64| {
+        assert!((got / want - 1.0).abs() < 1e-3, "{got} for {want}");
+    };
+    assert_eq!(energy.samples, 900);
+    near(energy.unmeasured, 0.1);
+    near(energy.peak_volts, 6.6);
+    near(energy.volts, 6.6 * (850.0 + 25.0) / 900.0);
+    let cycle = energy.cycle.unwrap();
+    assert_eq!(cycle.wake_ups, 9);
+    near(cycle.every.unwrap(), 0.1);
+    near(cycle.longest_at, 0.65);
 }
 
 /// Long enough to be read in parts, which meet on an edge. The longest period ends there.
