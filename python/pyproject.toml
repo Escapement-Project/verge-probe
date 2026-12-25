@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "escapement-verge-probe"
+description = "Use an MCU-Link probe that runs Verge: its supply, its pins, and what a board draws"
+license = "Apache-2.0"
+# The oldest Python that still gets fixes. The wheel's pyo3 feature, abi3-py311, says the same.
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.23.2"]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/Escapement-Project/verge-probe"
+
+[tool.maturin]
+module-name = "escapement_verge_probe"
+
+[tool.ruff]
+line-length = 100

@@ -1,0 +1,62 @@
+"""Builds the module with the library's simulated bench in it, and puts it where tests import it.
+
+Run with `uv run --no-project --with numpy --with pytest pytest python/tests`. Without
+`--no-project`, uv builds the package first, which needs maturin.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+PACKAGE = Path(__file__).parents[1]
+
+
+def build() -> Path:
+    done = subprocess.run(
+        ["cargo", "build", "--release", "--locked", "--features", "simulate"]
+        + ["--message-format", "json-render-diagnostics"],
+        cwd=PACKAGE,
+        env={**os.environ, "PYO3_BUILD_EXTENSION_MODULE": "1"},
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    messages = [json.loads(line) for line in done.stdout.splitlines()]
+    [library] = [
+        file
+        for message in messages
+        if message["reason"] == "compiler-artifact"
+        and message["target"]["name"] == "escapement_verge_probe_python"
+        for file in message["filenames"]
+    ]
+    return Path(library)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def module_path(tmp_path_factory):
+    """The directory the module is in, for a test that starts a Python of its own."""
+    directory = tmp_path_factory.mktemp("module")
+    suffix = ".pyd" if sys.platform == "win32" else ".abi3.so"
+    (directory / f"escapement_verge_probe{suffix}").write_bytes(build().read_bytes())
+    sys.path.insert(0, str(directory))
+    import escapement_verge_probe
+
+    # A build without the bench would reach for USB.
+    assert hasattr(escapement_verge_probe, "SimulatedBench")
+    return directory
+
+
+@pytest.fixture
+def verge(module_path):
+    import escapement_verge_probe
+
+    return escapement_verge_probe
+
+
+@pytest.fixture
+def pro(verge):
+    """An MCU-Link Pro that runs as fast as the computer can."""
+    return verge.SimulatedBench("ours-pro")

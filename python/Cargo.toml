@@ -1,0 +1,27 @@
+[package]
+name = "escapement-verge-probe-python"
+edition = "2024"
+license = "Apache-2.0"
+version = "0.9.0"
+description = "Python interface to escapement-verge-probe"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doc = false
+doctest = false
+
+[features]
+# A test build: every call reaches a simulated bench, and none reaches USB.
+simulate = ["escapement-verge-probe/simulate"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+enum_glob_use = "deny"
+
+[dependencies]
+escapement-verge-probe = { path = "..", features = ["tickwave"] }
+numpy = "0.30.0"
+pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
