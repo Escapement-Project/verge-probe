@@ -720,6 +720,7 @@ pub const SCENARIOS: &[(&str, &str)] = &[
     ),
     ("pro", "one MCU-Link Pro running stock V3.172"),
     ("ours-pro", "one MCU-Link Pro running a current Verge image"),
+    ("ours-pro-powered", "the same with its target supply on"),
     (
         "ours-pro-old-aux",
         "a Pro whose Verge Aux predates DIO commands",
@@ -1083,10 +1084,16 @@ impl SimBus {
                 let unit = bus.add_ours("26ea505");
                 bus.set_board(unit, crate::dap::Ours::BOARD_MCU_LINK_PRO);
             }
+            "ours-pro-powered" => {
+                let unit = bus.add_ours("26ea505");
+                bus.set_board(unit, crate::dap::Ours::BOARD_MCU_LINK_PRO);
+                bus.world().units[unit].energy.supply_on = true;
+            }
             "ours-pro-debugger" => {
                 let unit = bus.add_ours("26ea505");
                 bus.set_board(unit, crate::dap::Ours::BOARD_MCU_LINK_PRO);
                 bus.set_busy(unit, true);
+                bus.world().units[unit].energy.supply_on = true;
             }
             "ours-pro-aux-taken" => {
                 let unit = bus.add_ours("26ea505");

@@ -4,7 +4,7 @@
 use std::time::{Duration, SystemTime};
 
 use crate::record::Context;
-use crate::stream::{Converter, DioHeader, End, Header, Message, Total, skipped};
+use crate::stream::{Converter, DioHeader, End, Header, Message, Total, millivolts, skipped};
 use crate::verge_aux::{Aux, AuxError, AuxLink};
 use crate::{
     BoardKind, CaptureId, CommandError, EnergyCaptureSample, EnergyCaptureStart, EnergyError,
@@ -95,6 +95,8 @@ pub struct Counts {
     pub lost: u64,
     /// Pairs read under range: too near the high range's floor to trust.
     pub under_range: u64,
+    /// The highest voltage a pair read, in millivolts. A few at most where nothing fed the target.
+    pub peak_millivolts: u32,
     /// The DIO pins the stream reports, bit `k` for DIO`k`.
     pub pins: u8,
     /// Their levels after the latest edge, or where edges were lost, the levels known again.
@@ -389,6 +391,11 @@ impl<L: AuxLink> Reader<L> {
                     live.next_sequence =
                         Some(pairs.first_sequence.wrapping_add(pairs.pairs.len() as u32));
                     converter.add_message(pairs);
+                    if let Some(header) = &self.header {
+                        let peak = pairs.pairs.iter().map(|pair| pair.voltage_code).max();
+                        let peak = millivolts(peak.unwrap_or(0), header.full_scale_mv);
+                        counts.peak_millivolts = counts.peak_millivolts.max(peak);
+                    }
                     counts.under_range += under_range(converter);
                     counts.total = converter.total();
                 }
