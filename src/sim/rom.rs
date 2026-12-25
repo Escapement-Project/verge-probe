@@ -306,10 +306,7 @@ impl Protocol for SimRom {
             DATA => self.data(payload),
             _ => Err(CommunicationError::InvalidHeader),
         };
-        let owed = std::mem::take(&mut self.owed);
-        if !owed.is_zero() {
-            std::thread::sleep(owed);
-        }
+        super::sleep_for_real(&self.world, std::mem::take(&mut self.owed));
         result
     }
 

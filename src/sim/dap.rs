@@ -459,9 +459,7 @@ impl crate::verge_aux::AuxLink for SimAux {
                 waited += step;
                 world.advance(step)
             };
-            if !real.is_zero() {
-                std::thread::sleep(real);
-            }
+            super::sleep_for_real(&self.world, real);
         }
     }
 }

@@ -22,7 +22,7 @@ mod rom;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -278,6 +278,8 @@ pub(crate) struct World {
     pub now: Duration,
     /// Real time per simulated second, so that a demonstration can be watched.
     pace: Option<f64>,
+    /// How far real sleeps ran over what was asked. [`sleep_for_real`] takes it off the next ones.
+    overslept: Duration,
     next_generation: u64,
     pub units: Vec<SimUnit>,
     events: Vec<(Duration, usize, Event)>,
@@ -297,6 +299,29 @@ pub(crate) struct World {
     same_bootloaders: bool,
 }
 
+/// Sleeps the `real` time a paced step takes. An operating system may stretch a short sleep to
+/// several times its length, and a bench that let that add up would run ever later than its pace.
+fn sleep_for_real(world: &Mutex<World>, real: Duration) {
+    let lock = || {
+        world
+            .lock()
+            .expect("no simulated operation panics holding the bench")
+    };
+    let left = {
+        let mut world = lock();
+        let taken = world.overslept.min(real);
+        world.overslept -= taken;
+        real - taken
+    };
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    std::thread::sleep(left);
+    let over = started.elapsed().saturating_sub(left);
+    lock().overslept += over;
+}
+
 impl World {
     fn new() -> World {
         let recorded: Recorded = serde_json::from_str(include_str!("recorded.json"))
@@ -314,6 +339,7 @@ impl World {
         World {
             now: Duration::ZERO,
             pace: None,
+            overslept: Duration::ZERO,
             next_generation: 1,
             units: Vec::new(),
             events: Vec::new(),
@@ -1463,9 +1489,7 @@ impl Bus for SimBus {
 
     fn sleep(&self, duration: Duration) {
         let real = self.world().advance(duration);
-        if !real.is_zero() {
-            std::thread::sleep(real);
-        }
+        sleep_for_real(&self.world, real);
     }
 
     fn keeps_instances(&self) -> bool {
@@ -1474,5 +1498,36 @@ impl Bus for SimBus {
 
     fn tells_bootloaders_apart(&self) -> bool {
         !self.world().same_bootloaders
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paced_bench_makes_up_for_a_sleep_that_ran_over() {
+        let bus = SimBus::default().paced(1.0);
+        bus.world().overslept = Duration::from_secs(60);
+        let started = Instant::now();
+        bus.sleep(Duration::from_secs(40));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(bus.world().overslept, Duration::from_secs(20));
+
+        bus.world().overslept = Duration::from_millis(20);
+        let started = Instant::now();
+        bus.sleep(Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert_eq!(bus.now(), Duration::from_millis(40_050));
+    }
+
+    #[test]
+    fn a_paced_bench_notes_how_far_a_sleep_ran_over() {
+        let bus = SimBus::default().paced(1.0);
+        let started = Instant::now();
+        bus.sleep(Duration::from_millis(1));
+        let took = started.elapsed();
+        let over = bus.world().overslept;
+        assert!(!over.is_zero() && over <= took - Duration::from_millis(1));
     }
 }
