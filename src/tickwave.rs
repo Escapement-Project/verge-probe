@@ -90,6 +90,8 @@ pub enum Error {
     DioPairs,
     #[error("cancelled")]
     Cancelled,
+    #[error("{} is still being recorded", .0.display())]
+    BeingWritten(PathBuf),
     #[error("the recording is closed")]
     Closed,
     #[error("the recorder's disk writer stopped")]
@@ -1236,6 +1238,34 @@ pub fn finished(path: &Path) -> Result<bool> {
     Ok(finished_header(path)?.is_some())
 }
 
+/// Whether a program is still writing the recording at `path`, this one included. An unfinished
+/// recording nobody writes is one a crash cut off.
+pub fn being_written(path: &Path) -> Result<bool> {
+    // A lock there would keep other programs from reading the file, so ask for it with nobody
+    // else writing: the system refuses that while a writer holds it.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let opened = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path);
+        match opened {
+            Ok(_) => Ok(false),
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(windows))]
+    Ok(matches!(
+        File::open(path)?.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ))
+}
+
 /// A recording written again with full-size blocks into a copy beside it, not yet in its place.
 #[must_use = "the copy is removed unless persisted"]
 pub struct Compacted {
@@ -1255,9 +1285,15 @@ impl Compacted {
 /// Writes the recording at `path` again with full-size blocks into a copy beside it, leaving
 /// `path` as it is and readable meanwhile. A finished recording keeps its content id, which the
 /// Recutter checks, and each channel gets the overview its own rate calls for. One a crash cut
-/// off is finished by repair's rules, with its markers bundled and the overview it declared.
+/// off is finished by repair's rules, with its markers bundled and the overview it declared. One
+/// still [`being_written`] is refused.
 pub fn compacted(path: &Path) -> Result<Compacted> {
+    // Asked before the header is read: a writer that ends in between has left a finished file.
+    let written = being_written(path)?;
     let header = finished_header(path)?;
+    if header.is_none() && written {
+        return Err(Error::BeingWritten(path.to_owned()));
+    }
     let temp = temp_beside(path)?;
     let mut out = BufWriter::new(temp.as_file());
     let mut recutter = Recutter::new(write_options());
@@ -1357,6 +1393,14 @@ impl Syncer {
     }
 }
 
+/// The thread's handle on the file keeps its lock, so it closes before a dropped writer is gone and
+/// the recording can be repaired.
+impl Drop for Syncer {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
 /// How far a stream may stamp past what its pairs account for, in seconds (`Open::ahead`).
 const AHEAD_S: u32 = 60;
 
@@ -1373,6 +1417,10 @@ impl FileWriter {
                 std::io::ErrorKind::AlreadyExists => Error::Exists(path.to_owned()),
                 _ => error.into(),
             })?;
+        // What [`being_written`] looks for, held until the last handle closes. A file system
+        // without locks still takes the recording.
+        #[cfg(not(windows))]
+        let _ = file.try_lock();
         Ok(Self {
             path: path.to_owned(),
             syncer: Syncer::new(&file)?,

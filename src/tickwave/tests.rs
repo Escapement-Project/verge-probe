@@ -653,6 +653,42 @@ fn a_closed_recording_is_compacted_beside_itself_and_replaced_only_on_persist() 
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+/// Repairing it would put a cut-off copy in its place, and lose what its writer still has to come.
+#[test]
+fn a_recording_still_being_written_is_not_repaired() {
+    let messages = stream(shapes()[13]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture.tickwave");
+    let mut writer = FileWriter::create(&path, Context::default())
+        .unwrap()
+        .flushing_always();
+    let (first, rest) = messages.split_at(messages.len() / 2);
+    for message in first {
+        writer.ingest(message).unwrap();
+    }
+    assert!(!finished(&path).unwrap());
+    let refused = compact(&path);
+    assert!(
+        matches!(&refused, Err(Error::BeingWritten(at)) if *at == path),
+        "{refused:?}"
+    );
+    for message in rest {
+        writer.ingest(message).unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(
+        content(&std::fs::read(&path).unwrap()).0,
+        content(&encode(&messages)).0
+    );
+
+    // A crash lets go of the file, which is then repaired as before.
+    let crashed = dir.path().join("crashed.tickwave");
+    write_with_file_writer(&crashed, first, false);
+    assert!(!being_written(&crashed).unwrap());
+    compact(&crashed).unwrap();
+    assert!(finished(&crashed).unwrap());
+}
+
 #[test]
 fn closing_a_recording_whose_header_never_came_leaves_no_file() {
     let dir = tempfile::tempdir().unwrap();
