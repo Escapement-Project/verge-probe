@@ -58,7 +58,9 @@ pub enum OursFilter {
 /// Which units a batch takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
-    pub board: Board,
+    /// The boards the batch takes. Arming leaves out those the image is not built for
+    /// ([`Armed::fit`]).
+    pub boards: Vec<Board>,
     pub stock: StockFilter,
     pub ours: OursFilter,
     /// Units that arrive in ISP mode, as after fitting the jumper.
@@ -102,15 +104,20 @@ impl Filter {
         if self.bootloaders {
             kinds.push("in ISP mode".to_owned());
         }
-        if kinds.is_empty() {
+        if kinds.is_empty() || self.boards.is_empty() {
             return "no probe".to_owned();
         }
+        let boards: Vec<&str> = self.boards.iter().map(|board| board.name()).collect();
         let when = if self.attached {
             "attached now or later"
         } else {
             "attached from now on"
         };
-        format!("every {} {}, {when}", self.board, kinds.join(" or "))
+        format!(
+            "every {} {}, {when}",
+            boards.join(" and "),
+            kinds.join(" or ")
+        )
     }
 
     /// Whether a batch with this filter can arm with an image of this kind. Taking ours older than
@@ -142,8 +149,8 @@ pub enum ArmError {
     )]
     OursUndated,
     /// `image` follows "the image": what [`board::image_is_for`] says.
-    #[error("the batch takes the {board}, and the image {image}")]
-    NotForBoard { board: Board, image: String },
+    #[error("the batch takes {}, and the image {image}", board::the(.boards))]
+    NotForBoard { boards: Vec<Board>, image: String },
     /// See [`ImageVersion::Foreign`]: a batch installs none, whoever insists.
     #[error("the image is neither Verge nor NXP's firmware")]
     Foreign,
@@ -181,30 +188,30 @@ impl Armed {
         Payload::new(&self.image, &self.version)
     }
 
-    /// Whether a batch with `filter` can arm with this image: [`Filter::check_version`], and an
-    /// image of ours has to declare the board the batch takes. Stock's own image goes on any.
-    pub fn check(&self, filter: &Filter) -> Result<(), ArmError> {
-        check(filter, &self.image, &self.version)
+    /// The filter a batch arms with for this image, or why it can't: [`Filter::check_version`], and
+    /// an image of ours leaves only the boards it declares. Stock's own image goes on any.
+    pub fn fit(&self, filter: Filter) -> Result<Filter, ArmError> {
+        fit(filter, &self.image, &self.version)
     }
 }
 
-/// [`Armed::check`], for an image not armed yet.
-pub fn check(filter: &Filter, image: &Image, version: &ImageVersion) -> Result<(), ArmError> {
+/// [`Armed::fit`], for an image not armed yet.
+pub fn fit(mut filter: Filter, image: &Image, version: &ImageVersion) -> Result<Filter, ArmError> {
     filter.check_version(version)?;
     match version {
-        ImageVersion::Stock(_) => return Ok(()),
+        ImageVersion::Stock(_) => return Ok(filter),
         ImageVersion::Foreign => return Err(ArmError::Foreign),
         ImageVersion::Ours(_) | ImageVersion::Unknown => {}
     }
-    let boards = image.boards()?;
-    if boards.contains(&filter.board) {
-        Ok(())
-    } else {
-        Err(ArmError::NotForBoard {
-            board: filter.board,
+    let declared = image.boards()?;
+    if !filter.boards.iter().any(|board| declared.contains(board)) {
+        return Err(ArmError::NotForBoard {
+            boards: filter.boards,
             image: board::image_is_for(image)?,
-        })
+        });
     }
+    filter.boards.retain(|board| declared.contains(board));
+    Ok(filter)
 }
 
 /// Why a batch leaves a probe in ISP mode alone, where [`Filter::bootloaders`] is off and it told
@@ -270,13 +277,13 @@ pub fn judge(unit: &Unit, filter: &Filter, version: &ImageVersion) -> Verdict {
         }
         State::Bootloader | State::Probe { .. } => {}
     }
-    if !filter.board.takes(unit) {
+    if !filter.boards.iter().any(|board| board.takes(unit)) {
         return Verdict::Skip(match unit.hardware() {
             Hardware::Unknown => format!(
                 "its firmware does not say which board it is, so it is not known to be {}",
-                filter.board.a()
+                board::one_of(&filter.boards)
             ),
-            other => format!("{other}, not {}", filter.board.a()),
+            other => format!("{other}, not {}", board::one_of(&filter.boards)),
         });
     }
     let taken = match &unit.state {
@@ -855,7 +862,7 @@ pub struct Batch<'b, B: Bus> {
 }
 
 impl<'b, B: Bus + Sync> Batch<'b, B> {
-    /// Arms a batch, once [`Armed::check`] passes. `stop` stops it taking units; `cancel` stops
+    /// Arms a batch, with `filter` as [`Armed::fit`] leaves it. `stop` stops it taking units; `cancel` stops
     /// the update under way, as a single update's cancel does. `limit` stops it after that many
     /// units are updated.
     pub fn arm(
@@ -867,7 +874,7 @@ impl<'b, B: Bus + Sync> Batch<'b, B> {
         cancel: Cancel,
         limit: Option<NonZeroUsize>,
     ) -> Result<Batch<'b, B>, ArmError> {
-        armed.check(&filter)?;
+        let filter = armed.fit(filter)?;
         Ok(Batch {
             bus: Watch {
                 bus,

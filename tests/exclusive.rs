@@ -154,7 +154,7 @@ fn blinking_beside_an_update_with_exclusive_opens() {
         repo: Default::default(),
     };
     let filter = Filter {
-        board: Board::McuLink,
+        boards: vec![Board::McuLink],
         stock: StockFilter::Any,
         ours: OursFilter::Older,
         bootloaders: false,

@@ -153,7 +153,7 @@ fn release() -> Armed {
 
 fn filter() -> Filter {
     Filter {
-        board: Board::McuLink,
+        boards: vec![Board::McuLink],
         stock: StockFilter::Any,
         ours: OursFilter::Older,
         bootloaders: false,
@@ -1636,6 +1636,57 @@ fn a_batch_that_cannot_date_ours_does_not_arm() {
     }
 }
 
+/// A batch for both boards takes each, as far as the image is built for it.
+#[test]
+fn a_batch_takes_both_boards_the_image_is_for() {
+    let for_boards = |boards| Armed {
+        image: escapement_verge_probe::image::Image::parse(
+            escapement_verge_probe::sim::firmware_srecord_declaring(&ours("v0.3.0"), boards)
+                .as_bytes(),
+        )
+        .unwrap(),
+        ..release()
+    };
+    let every = "running NXP's firmware or Verge older than the image, attached from now on";
+    let skipped = Status::Skipped("an MCU-Link Pro, not a standalone MCU-Link".into());
+    for (declared, described, pro_ends) in [
+        (
+            0b11,
+            "standalone MCU-Link and MCU-Link Pro",
+            Status::Updated,
+        ),
+        (0b01, "standalone MCU-Link", skipped),
+    ] {
+        let bus = SimBus::default();
+        let both = Filter {
+            boards: Board::ALL.to_vec(),
+            ..filter()
+        };
+        let mut batch = Batch::arm(
+            &bus,
+            for_boards(declared),
+            both,
+            Timing::default(),
+            Cancel::new(),
+            Cancel::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            batch.filter().describe(),
+            format!("every {described} {every}")
+        );
+        let mut seen = Seen::default();
+        batch.step(&mut seen).unwrap();
+        let pro = bus.plug_in_later(Duration::from_secs(1), stock("3.172"));
+        bus.set_board(pro, Ours::BOARD_MCU_LINK_PRO);
+        bus.plug_in_later(Duration::from_secs(1), stock("3.172"));
+        drive(&mut batch, &bus, &mut seen, Duration::from_secs(60));
+        assert_eq!(status(&batch, "1-1"), pro_ends, "{described}");
+        assert_eq!(status(&batch, "1-2"), Status::Updated, "{described}");
+    }
+}
+
 /// A batch for the Pro arms only with an image that declares the Pro, or stock's, and takes only
 /// units that say they are one.
 #[test]
@@ -1643,7 +1694,7 @@ fn a_batch_for_the_pro_takes_pros_with_an_image_that_declares_it() {
     use escapement_verge_probe::batch::ArmError;
     let bus = SimBus::default();
     let pro_filter = Filter {
-        board: Board::McuLinkPro,
+        boards: vec![Board::McuLinkPro],
         ..filter()
     };
     let refused = Batch::arm(
@@ -1658,7 +1709,7 @@ fn a_batch_for_the_pro_takes_pros_with_an_image_that_declares_it() {
     assert_eq!(
         refused.err(),
         Some(ArmError::NotForBoard {
-            board: Board::McuLinkPro,
+            boards: vec![Board::McuLinkPro],
             image: "declares no boards, so verge takes it as a Verge image for the standalone MCU-Link only".into()
         })
     );
@@ -2035,7 +2086,7 @@ fn a_batch_does_not_arm_with_a_file_that_is_no_firmware_for_a_probe() {
         ours: OursFilter::Any,
         ..filter()
     };
-    assert!(matches!(foreign.check(&any), Err(ArmError::Foreign)));
+    assert!(matches!(foreign.fit(any), Err(ArmError::Foreign)));
 }
 
 /// A file has no version, so a unit back on its port running ours cannot be told current by the

@@ -44,7 +44,7 @@ fn a_failure_stays_in_the_tally_when_another_unit_takes_its_port() {
         repo: Default::default(),
     };
     let filter = Filter {
-        board: Board::McuLink,
+        boards: vec![Board::McuLink],
         stock: StockFilter::Any,
         ours: OursFilter::Any,
         bootloaders: false,
@@ -95,7 +95,7 @@ fn a_failure_on_stock_stays_in_the_tally_when_a_unit_running_ours_takes_its_port
         repo: Default::default(),
     };
     let filter = Filter {
-        board: Board::McuLink,
+        boards: vec![Board::McuLink],
         stock: StockFilter::Any,
         ours: OursFilter::Any,
         bootloaders: false,
@@ -151,7 +151,7 @@ fn another_unit_running_ours_on_the_port_is_a_unit_of_its_own() {
         repo: Default::default(),
     };
     let filter = Filter {
-        board: Board::McuLink,
+        boards: vec![Board::McuLink],
         stock: StockFilter::Any,
         ours: OursFilter::Any,
         bootloaders: false,

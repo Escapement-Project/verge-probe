@@ -83,15 +83,37 @@ impl fmt::Display for Board {
 /// Which jumper the ISP jumper is, where nothing says which board a unit is.
 pub const ISP_JUMPERS: &str = "J3 on a standalone MCU-Link, J4 on an MCU-Link Pro";
 
+/// `names` as a list in a sentence, with `last` before the last one.
+fn listed(names: &[String], last: &str) -> String {
+    match names {
+        [] => "no board".to_owned(),
+        [one] => one.clone(),
+        [rest @ .., end] => format!("{} {last} {end}", rest.join(", ")),
+    }
+}
+
+/// These boards by name: "the standalone MCU-Link and the MCU-Link Pro".
+#[must_use]
+pub fn the(boards: &[Board]) -> String {
+    let names: Vec<String> = boards.iter().map(|board| format!("the {board}")).collect();
+    listed(&names, "and")
+}
+
+/// One of these boards: "a standalone MCU-Link or an MCU-Link Pro".
+#[must_use]
+pub fn one_of(boards: &[Board]) -> String {
+    let names: Vec<String> = boards.iter().map(|board| board.a().to_owned()).collect();
+    listed(&names, "or")
+}
+
 /// The boards an image runs on, to follow "built for" in a sentence: "the standalone MCU-Link
 /// only", or "the standalone MCU-Link and the MCU-Link Pro".
 #[must_use]
 pub fn built_for(boards: &[Board]) -> String {
-    let names: Vec<String> = boards.iter().map(|board| format!("the {board}")).collect();
-    match names.as_slice() {
+    match boards {
         [] => "no board this version knows".to_owned(),
-        [one] => format!("{one} only"),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [_] => format!("{} only", the(boards)),
+        _ => the(boards),
     }
 }
 

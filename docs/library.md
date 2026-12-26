@@ -228,10 +228,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut Quiet,
     )?;
     let armed = Armed::new(loaded, source, github.repo().clone());
-    // Standalone MCU-Links running NXP's firmware, or Verge older than
-    // the release, from those plugged in from now on.
+    // Either board, running NXP's firmware or Verge older than the
+    // release, from those plugged in from now on.
     let filter = Filter {
-        board: Board::McuLink,
+        boards: Board::ALL.to_vec(),
         stock: StockFilter::Any,
         ours: OursFilter::Older,
         bootloaders: false,
