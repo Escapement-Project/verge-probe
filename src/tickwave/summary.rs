@@ -236,7 +236,10 @@ fn pin(
     seconds: &impl Fn(f64) -> f64,
     cancel: &AtomicBool,
 ) -> Result<Pin> {
-    let ChannelPlace::Digital { start, end, gaps } = recording.known(channel)? else {
+    let ChannelPlace::Digital {
+        start, end, gaps, ..
+    } = recording.known(channel)?
+    else {
         return Err(Error::NotVerge);
     };
     // Some seconds' worth of edges at a time, however long the recording is.
