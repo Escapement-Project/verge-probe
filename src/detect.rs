@@ -500,6 +500,18 @@ pub fn pick<'a>(
     }
 }
 
+/// The units in ISP mode, minis too. Their USB IDs say so, and no unit is opened.
+pub fn in_isp_mode<B: Bus>(bus: &B) -> Result<Vec<Unit>, BusError> {
+    Ok(bus
+        .devices()?
+        .into_iter()
+        .filter_map(|device| {
+            let role = device.role().filter(|role| !role.is_firmware())?;
+            Some(query(bus, device, role))
+        })
+        .collect())
+}
+
 /// What one device runs, asked as [`detect`] asks every device. `None` for a device this tool
 /// ignores.
 pub fn query_device<B: Bus>(bus: &B, device: UsbDevice) -> Option<Unit> {

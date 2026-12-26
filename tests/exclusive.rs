@@ -1,7 +1,7 @@
 //! Batches on a bus that refuses a second open of a unit already open, as real USB does
 //! (nusb's claim, WinUSB and IOKit are exclusive); the simulated bench alone lets two handles open
-//! one unit. Each command holds its unit for 2 ms of real time, so the blink thread meets the
-//! update's own opens.
+//! one unit. Each command holds its unit for 2 ms of real time, so the blink thread would meet an
+//! update that opened any unit but its own.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -178,6 +178,9 @@ fn blinking_beside_an_update_with_exclusive_opens() {
     batch.run_to_end(&mut seen).unwrap();
     let results: Vec<Settled> = seen.records.iter().map(|r| r.result).collect();
     assert_eq!(results, [Settled::Updated; 4], "{:?}", seen.records);
-    // The opens did meet: otherwise this proves nothing about contention.
-    assert!(bus.busy.load(Ordering::Relaxed) > 0, "no open was refused");
+    assert_eq!(
+        bus.busy.load(Ordering::Relaxed),
+        0,
+        "an update opened a unit that was blinking"
+    );
 }

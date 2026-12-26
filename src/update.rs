@@ -251,8 +251,8 @@ pub fn enter_bootloader<B: Bus>(
     enter(bus, unit, true, timing, progress, cancel, cancel)
 }
 
-/// The jumper-free path `unit` takes into its bootloader, given every unit attached (`all`), or why
-/// it has none.
+/// The jumper-free path `unit` takes into its bootloader, or why it has none, given every unit
+/// attached (`all`), or at least those in ISP mode.
 ///
 /// Another unit in ISP mode closes the jumper-free path, because the flash that follows could not
 /// tell the two bootloaders apart. With `alone`, nothing follows: other bootloaders are left out
@@ -304,12 +304,12 @@ fn enter<B: Bus>(
     cancel: &Cancel,
     stop: &Cancel,
 ) -> Result<UsbDevice, UpdateError> {
-    let all = detect::detect(bus)?;
+    let in_isp = detect::in_isp_mode(bus)?;
     if stop.is_cancelled() {
         return Err(UpdateError::Stopped);
     }
-    let before: Vec<String> = all.iter().map(|u| u.device.instance.clone()).collect();
-    let path = entry_path(unit, &all, alone, bus.tells_bootloaders_apart())?;
+    let before: Vec<String> = in_isp.iter().map(|u| u.device.instance.clone()).collect();
+    let path = entry_path(unit, &in_isp, alone, bus.tells_bootloaders_apart())?;
 
     progress.start(Step::EnterBootloader, 0);
     if let State::SwdJumper { .. } = unit.state {
@@ -632,10 +632,11 @@ pub fn wait_for_return<B: Bus>(
         Some(Role::Bootloader) => Ok(Outcome::JumperStillFitted),
         _ => {
             bus.sleep(timing.settle);
-            let units = detect::detect(bus)?;
-            let unit = units
+            let unit = bus
+                .devices()?
                 .into_iter()
-                .find(|u| u.device.instance == device.instance)
+                .find(|d| d.instance == device.instance)
+                .and_then(|device| detect::query_device(bus, device))
                 .ok_or(UpdateError::NoReturn(timing.firmware_returns))?;
             Ok(Outcome::Running(Box::new(unit)))
         }
@@ -701,11 +702,11 @@ pub fn install<B: Bus>(
     cancel: &Cancel,
     stop: &Cancel,
 ) -> Result<Outcome, UpdateError> {
-    let units = detect::detect(bus)?;
+    let in_isp = detect::in_isp_mode(bus)?;
     if stop.is_cancelled() {
         return Err(UpdateError::Stopped);
     }
-    let offer = paths::offer(unit, &units);
+    let offer = paths::offer(unit, &in_isp);
     match offer.best() {
         Some(Path::FlashNow) => flash_now(bus, payload.image, None, timing, progress, cancel),
         Some(Path::OursJumperFree | Path::StockJumperFree | Path::DaplinkRsJumperFree) => {

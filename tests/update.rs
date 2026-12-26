@@ -1442,3 +1442,45 @@ fn a_restart_waits_for_the_unit_to_come_back() {
         Err(update::RestartError::Request(_))
     ));
 }
+
+/// Updating the unit a command names sends nothing to another one, which another program may be using
+/// between its commands.
+#[test]
+fn an_update_leaves_the_other_units_alone() {
+    let bus = SimBus::default();
+    bus.add_ours("v0.2.0");
+    bus.add_ours("v0.2.0");
+    let serial = bus.serial(1).0;
+    let unit = escapement_verge_probe::detect::detect_named(&bus, Some(&serial))
+        .unwrap()
+        .remove(0);
+    let outcome = install_release(&bus, &unit, &mut Steps::default()).unwrap();
+    assert!(matches!(running(&outcome), Firmware::Ours(o) if o.firmware == "v0.3.0"));
+    let log = bus.log();
+    let sent = |port: &str| {
+        log.iter()
+            .filter(|line| {
+                line.starts_with(&format!("{port}: DAP"))
+                    || line.starts_with(&format!("{port}: control"))
+            })
+            .count()
+    };
+    assert_ne!(sent("1-2"), 0, "{log:#?}");
+    assert_eq!(sent("1-1"), 0, "{log:#?}");
+}
+
+fn install_release(
+    bus: &SimBus,
+    unit: &Unit,
+    progress: &mut dyn Progress,
+) -> Result<Outcome, UpdateError> {
+    update::install(
+        bus,
+        unit,
+        Payload::new(&firmware_image(&ours("v0.3.0")), &FILE),
+        &Timing::default(),
+        progress,
+        &Cancel::new(),
+        &Cancel::new(),
+    )
+}

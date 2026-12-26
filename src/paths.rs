@@ -140,8 +140,8 @@ pub fn asking_again_may_free(guess: &Guess) -> bool {
         || matches!(guess, Guess::Stock(Some(v)) if v.has_jumper_free_update())
 }
 
-/// The paths `unit` allows, given every attached unit. An offer with no path has a note first
-/// that says why.
+/// The paths `unit` allows, given every attached unit, or at least those in ISP mode
+/// ([`crate::detect::in_isp_mode`]). An offer with no path has a note first that says why.
 ///
 /// Every LPC55S69 ROM enumerates alike, so the tool flashes a bootloader only when it is the only
 /// one, and offers a running unit no path while another unit is in ISP mode: either path would

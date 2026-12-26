@@ -1526,50 +1526,39 @@ fn the_tally_keeps_units_that_were_unplugged() {
     assert_eq!((tally.updated, tally.failed), (1, 1), "{tally}");
 }
 
-/// A stop that lands while the update looks at the bus, before the unit is asked for its
-/// bootloader, still keeps it out of the bootloader. The opens are: the arrival asked, asked
-/// again, the update's look at the bus, the entry's look at the bus, and the entry's own.
+/// A stop that lands as the update opens the unit, before it is asked for its bootloader, still
+/// keeps it out of the bootloader. The opens are: the arrival asked, asked again, and the entry's.
 #[test]
 fn a_stop_before_the_bootloader_request_starts_no_update() {
-    for stop_at in [3, 4, 5] {
-        let bus = SimBus::default();
-        let stop = Cancel::new();
-        let opens = AtomicUsize::new(0);
-        let mut hooked = Hooked::new(&bus);
-        hooked.on_open = Box::new(|_| {
-            let opened = opens.fetch_add(1, Ordering::Relaxed) + 1;
-            if opened == stop_at {
-                stop.cancel();
-            }
-        });
-        let mut batch = Batch::arm(
-            &hooked,
-            release(),
-            filter(),
-            Timing::default(),
-            stop.clone(),
-            Cancel::new(),
-            None,
-        )
-        .unwrap();
-        let mut seen = Seen::default();
-        bus.plug_in_later(Duration::from_secs(1), stock("3.172"));
-        batch.run_to_end(&mut seen).unwrap();
-        assert!(
-            !bus.log().iter().any(|l| l.contains("DAP 8101")),
-            "stopped at open {stop_at}, and the unit was still asked for its bootloader"
-        );
-        assert_eq!(
-            opens.load(Ordering::Relaxed),
-            stop_at,
-            "stopped at open {stop_at}"
-        );
-        let results: Vec<Settled> = seen.records.iter().map(|r| r.result).collect();
-        assert_eq!(results, [Settled::Waiting], "stopped at open {stop_at}");
-    }
+    let bus = SimBus::default();
+    let stop = Cancel::new();
+    let opens = AtomicUsize::new(0);
+    let mut hooked = Hooked::new(&bus);
+    hooked.on_open = Box::new(|_| {
+        if opens.fetch_add(1, Ordering::Relaxed) + 1 == 3 {
+            stop.cancel();
+        }
+    });
+    let mut batch = Batch::arm(
+        &hooked,
+        release(),
+        filter(),
+        Timing::default(),
+        stop.clone(),
+        Cancel::new(),
+        None,
+    )
+    .unwrap();
+    let mut seen = Seen::default();
+    bus.plug_in_later(Duration::from_secs(1), stock("3.172"));
+    batch.run_to_end(&mut seen).unwrap();
+    assert!(!bus.log().iter().any(|l| l.contains("DAP 8101")));
+    assert_eq!(opens.load(Ordering::Relaxed), 3);
+    let results: Vec<Settled> = seen.records.iter().map(|r| r.result).collect();
+    assert_eq!(results, [Settled::Waiting]);
 }
 
-/// A single update's cancel, arriving while the entry looks at the bus, sends no request.
+/// A single update's cancel, arriving as the entry opens the unit, sends no request.
 #[test]
 fn a_cancel_before_the_bootloader_request_sends_none() {
     let bus = SimBus::default();
