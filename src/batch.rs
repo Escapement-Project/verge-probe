@@ -794,6 +794,10 @@ impl<B: Bus> Bus for Watch<'_, B> {
         self.bus.open_isp(device)
     }
 
+    fn reset_port(&self, device: &UsbDevice) -> Result<(), BusError> {
+        self.bus.reset_port(device)
+    }
+
     fn now(&self) -> Duration {
         self.bus.now()
     }

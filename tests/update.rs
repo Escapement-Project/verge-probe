@@ -1499,3 +1499,42 @@ fn a_restart_waits_until_the_unit_may_be_opened() {
         assert_eq!(bus.open_dap(&back).is_ok(), opened, "{opens_after} ms");
     }
 }
+
+/// Hides the unit's leaving as its bootloader is told to reset.
+struct HideAtReset<'b>(&'b SimBus);
+
+impl Progress for HideAtReset<'_> {
+    fn start(&mut self, step: Step, _: u64) {
+        if step == Step::Reset {
+            self.0.hide_leaving(0);
+        }
+    }
+}
+
+/// A hub that sits on the news that a unit left makes it look as if it never restarted. Its port is
+/// reset then, and the update goes on: on the way into the bootloader, and on the way out.
+#[test]
+fn a_restart_a_hub_hides_is_found_by_resetting_the_port() {
+    for on_the_way_in in [true, false] {
+        let bus = SimBus::default();
+        bus.add_ours("v0.2.0");
+        let unit = detect(&bus).unwrap().remove(0);
+        let outcome = if on_the_way_in {
+            bus.hide_leaving(0);
+            install_release(&bus, &unit, &mut Steps::default())
+        } else {
+            install_release(&bus, &unit, &mut HideAtReset(&bus))
+        }
+        .unwrap();
+        assert!(matches!(running(&outcome), Firmware::Ours(o) if o.firmware == "v0.3.0"));
+        assert!(bus.log().iter().any(|line| line == "1-1: port reset"));
+    }
+
+    let bus = SimBus::default();
+    bus.add_ours("v0.3.0");
+    let unit = detect(&bus).unwrap().remove(0);
+    bus.hide_leaving(0);
+    update::restart(&bus, &unit).unwrap();
+    let back = detect(&bus).unwrap().remove(0);
+    assert!(matches!(back.state, State::Probe { .. }), "{back:?}");
+}

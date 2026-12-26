@@ -136,6 +136,12 @@ pub trait Bus {
     ) -> Result<Result<(), LinkError>, BusError>;
     /// Opens the ROM bootloader's HID interface.
     fn open_isp(&self, device: &UsbDevice) -> Result<Self::Isp, BusError>;
+    /// Resets the port `device` is on, so that the system finds out what is on it now. A hub can sit
+    /// on the news that a device left, and then a unit that restarted looks as if it never had.
+    /// `Ok` when something answered on the port: it keeps its [`UsbDevice::instance`] if it is what
+    /// was there before, and has a new one if not. Fails where the system offers no such reset, as on
+    /// Windows.
+    fn reset_port(&self, device: &UsbDevice) -> Result<(), BusError>;
     /// Time since an arbitrary start.
     fn now(&self) -> Duration;
     fn sleep(&self, duration: Duration);

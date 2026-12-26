@@ -184,6 +184,10 @@ pub struct SimUnit {
     pub busy: bool,
     /// The system does not let this user open the unit, as on Linux without the udev rules.
     pub denied: bool,
+    /// The hub does not report that it left, until its port is reset.
+    pub hub_hides: bool,
+    /// What the system still lists for it while the hub hides that it left.
+    pub listed: Option<UsbDevice>,
     /// Another program holds Verge Aux.
     pub aux_busy: bool,
     /// An MCU-Link mini, whose bootloader enumerates as `1fc9:0022`.
@@ -406,6 +410,9 @@ impl World {
                 self.log.push(format!("{}: unplugged", u.location));
             }
             Event::Leave => {
+                if self.units[unit].hub_hides {
+                    self.units[unit].listed = self.device(unit);
+                }
                 let u = &mut self.units[unit];
                 u.instance = None;
                 u.mode = Mode::Silent;
@@ -592,6 +599,14 @@ impl World {
                     Some(Ours::BOARD_MCU_LINK_PRO | Ours::BOARD_MCU_LINK)
                 ),
         })
+    }
+
+    /// What the system lists for the unit.
+    fn listed(&self, unit: usize) -> Option<UsbDevice> {
+        self.units[unit]
+            .listed
+            .clone()
+            .or_else(|| self.device(unit))
     }
 
     pub fn unit_for(&self, device: &UsbDevice) -> Option<usize> {
@@ -872,6 +887,8 @@ impl SimBus {
             jumper: false,
             busy: false,
             denied: false,
+            hub_hides: false,
+            listed: None,
             aux_busy: false,
             mini: false,
             stale_replies: Vec::new(),
@@ -961,6 +978,11 @@ impl SimBus {
     /// Lets this user open a unit only `after` it enumerates, as udev takes a moment.
     pub fn set_opens_after(&self, after: Duration) {
         self.world().opens_after = after;
+    }
+
+    /// The unit's hub does not report the next time it leaves, until its port is reset.
+    pub fn hide_leaving(&self, unit: usize) {
+        self.world().units[unit].hub_hides = true;
     }
 
     pub fn set_aux_busy(&self, unit: usize, busy: bool) {
@@ -1355,7 +1377,7 @@ impl Bus for SimBus {
         let mut world = self.world();
         world.settle();
         Ok((0..world.units.len())
-            .filter_map(|unit| world.device(unit))
+            .filter_map(|unit| world.listed(unit))
             .filter(|device| device.role().is_some())
             .collect())
     }
@@ -1364,7 +1386,7 @@ impl Bus for SimBus {
         let mut world = self.world();
         world.settle();
         Ok((0..world.units.len())
-            .filter_map(|unit| world.device(unit))
+            .filter_map(|unit| world.listed(unit))
             .collect())
     }
 
@@ -1499,6 +1521,33 @@ impl Bus for SimBus {
             .clone()
             .unwrap_or_else(|| device.instance.clone());
         Ok(SimRom::new(self.world.clone(), unit, instance, generation))
+    }
+
+    fn reset_port(&self, device: &UsbDevice) -> Result<(), BusError> {
+        let mut world = self.world();
+        world.settle();
+        let unit = (0..world.units.len())
+            .find(|&unit| world.listed(unit).as_ref() == Some(device))
+            .ok_or_else(|| BusError::Gone {
+                device: device.to_string(),
+            })?;
+        let now = world.device(unit);
+        let u = &mut world.units[unit];
+        u.hub_hides = false;
+        u.listed = None;
+        // As Linux does: the instance changes only with the descriptors.
+        let instance = device.instance.clone();
+        if now.is_some_and(|now| {
+            UsbDevice {
+                instance: instance.clone(),
+                ..now
+            } == *device
+        }) {
+            u.instance = Some(instance);
+        }
+        let line = format!("{}: port reset", u.location);
+        world.log.push(line);
+        Ok(())
     }
 
     fn now(&self) -> Duration {

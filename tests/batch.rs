@@ -115,6 +115,9 @@ impl Bus for Hooked<'_> {
     fn open_isp(&self, device: &UsbDevice) -> Result<SimRom, BusError> {
         self.bus.open_isp(device)
     }
+    fn reset_port(&self, device: &UsbDevice) -> Result<(), BusError> {
+        self.bus.reset_port(device)
+    }
 
     fn now(&self) -> Duration {
         self.bus.now()

@@ -385,6 +385,19 @@ impl Bus for UsbBus {
         Ok(HidRom::new(hid, device.to_string(), ROM_TIMEOUT))
     }
 
+    fn reset_port(&self, device: &UsbDevice) -> Result<(), BusError> {
+        let open_error = |error: nusb::Error| BusError::Open {
+            device: device.to_string(),
+            reason: error.to_string(),
+        };
+        let usb = self.find(device)?.open().wait().map_err(open_error)?;
+        match usb.reset().wait() {
+            // Linux calls the device gone when another one answers on its port, and lists that one next.
+            Err(error) if error.kind() == nusb::ErrorKind::Disconnected => Ok(()),
+            reset => reset.map_err(open_error),
+        }
+    }
+
     fn now(&self) -> Duration {
         self.started.elapsed()
     }

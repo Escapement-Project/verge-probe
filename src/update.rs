@@ -67,7 +67,7 @@ pub enum UpdateError {
     )]
     NoneInIsp,
     #[error(
-        "the probe did not come back as its bootloader within {} s. Use the ISP jumper ({jumpers})",
+        "the probe did not come back as its bootloader within {} s. Unplug it, plug it back in and try again. If that fails too, use the ISP jumper ({jumpers})",
         .0.as_secs(),
         jumpers = ISP_JUMPERS
     )]
@@ -196,6 +196,42 @@ fn wait_until<B: Bus, T>(
         }
         // The last look falls on the deadline, so nothing arriving after it is accepted.
         bus.sleep(timing.poll.min(deadline - now));
+    }
+}
+
+/// How long a unit has to show up once its port was reset.
+const AFTER_PORT_RESET: Duration = Duration::from_secs(5);
+
+/// [`wait_until`] for a unit that was told to restart and was last seen as `was`. If the system still
+/// lists that device when the time is up, it may have missed the restart, so its port is reset and
+/// the wait goes on for [`AFTER_PORT_RESET`].
+fn wait_for_restart<B: Bus, T>(
+    bus: &B,
+    was: &UsbDevice,
+    timing: &Timing,
+    limit: Duration,
+    cancel: &Cancel,
+    left: Left,
+    mut look: impl FnMut(&[UsbDevice]) -> Option<T>,
+) -> Result<Option<T>, UpdateError> {
+    let found = wait_until(bus, timing, limit, cancel, left, &mut look)?;
+    if found.is_some() || !reset_if_still_listed(bus, was)? {
+        return Ok(found);
+    }
+    wait_until(bus, timing, AFTER_PORT_RESET, cancel, left, look)
+}
+
+/// Resets the port of `was` if the system still lists it. Returns whether it did.
+fn reset_if_still_listed<B: Bus>(bus: &B, was: &UsbDevice) -> Result<bool, BusError> {
+    if !bus.devices()?.iter().any(|d| d.instance == was.instance) {
+        return Ok(false);
+    }
+    match bus.reset_port(was) {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            tracing::debug!("could not reset the port of {was}: {error}");
+            Ok(false)
+        }
     }
 }
 
@@ -355,8 +391,9 @@ fn enter<B: Bus>(
     }
 
     progress.start(Step::WaitForBootloader, 0);
-    let found = wait_until(
+    let found = wait_for_restart(
         bus,
+        &unit.device,
         timing,
         timing.bootloader_appears,
         cancel,
@@ -578,8 +615,9 @@ pub fn wait_for_return<B: Bus>(
     // Windows a bootloader that comes back to the same port keeps its instance, so there it is
     // the unit only once it has been seen gone.
     let mut gone = false;
-    let back = wait_until(
+    let back = wait_for_restart(
         bus,
+        rom,
         timing,
         timing.firmware_returns,
         cancel,
@@ -808,10 +846,26 @@ pub fn restart<B: Bus>(bus: &B, unit: &Unit) -> Result<(), RestartError> {
     )
     .map_err(RestartError::Open)?
     .map_err(RestartError::Request)?;
-    // It leaves USB, resets and enumerates again. Windows can give it back the same instance, so
-    // there it counts as back only once it has been seen gone.
-    let deadline = bus.now() + RESTART_RETURNS;
-    let mut gone = false;
+    // What answers a port reset with the same descriptors keeps its instance, so then it counts.
+    if came_back(bus, unit, RESTART_RETURNS, false)?
+        || (reset_if_still_listed(bus, &unit.device).map_err(RestartError::Look)?
+            && came_back(bus, unit, AFTER_PORT_RESET, true)?)
+    {
+        Ok(())
+    } else {
+        Err(RestartError::NoReturn)
+    }
+}
+
+/// Waits up to `limit` for `unit`, told to restart, to enumerate again. Windows can give it back the
+/// same instance, so that one counts only once it has been seen `gone`.
+fn came_back<B: Bus>(
+    bus: &B,
+    unit: &Unit,
+    limit: Duration,
+    mut gone: bool,
+) -> Result<bool, RestartError> {
+    let deadline = bus.now() + limit;
     let mut back = false;
     while bus.now() < deadline {
         bus.sleep(Duration::from_millis(100));
@@ -829,11 +883,7 @@ pub fn restart<B: Bus>(bus: &B, unit: &Unit) -> Result<(), RestartError> {
             Some(_) => {}
         }
     }
-    if back {
-        Ok(())
-    } else {
-        Err(RestartError::NoReturn)
-    }
+    Ok(back)
 }
 
 /// Whether the system lets this user open `device` yet: Linux lists a device a moment before udev has
