@@ -131,7 +131,10 @@ impl Line {
     /// as known at its level: the Recorder gives it the header's levels, which an export takes as
     /// the pins' levels until the stream's first report.
     fn at(layout: &Layout, channel: usize, from: i64, cancel: &AtomicBool) -> Result<Self> {
-        let ChannelPlace::Digital { start, end, gaps } = layout.recording.known(channel)? else {
+        let ChannelPlace::Digital {
+            start, end, gaps, ..
+        } = layout.recording.known(channel)?
+        else {
             return Err(Error::NotVerge);
         };
         let known = from < end && !gaps.iter().any(|g| g.from <= from && from < g.to);
