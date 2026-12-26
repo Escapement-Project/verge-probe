@@ -242,6 +242,8 @@ pub(crate) enum Event {
     Unplug,
     /// The ISP jumper goes on or comes off, for the next start.
     Jumper(bool),
+    /// The system lets this user open it from now on.
+    Allow,
     /// Its capture gets an acquisition fault.
     EnergyFault,
 }
@@ -289,6 +291,8 @@ pub(crate) struct World {
     /// The most LPC55S69 bootloaders that were ever on the bus at once.
     pub max_bootloaders: usize,
     pub boot_after_reset: Duration,
+    /// How long after a unit enumerates the system lets this user open it.
+    opens_after: Duration,
     /// Whether devices report the port they are on, as every platform the tool knows does.
     locations: bool,
     /// Whether a device that comes back keeps its instance, as a Windows device instance ID
@@ -324,6 +328,7 @@ impl World {
             stock: stock.dap_info,
             max_bootloaders: 0,
             boot_after_reset: Duration::from_millis(1000),
+            opens_after: Duration::ZERO,
             locations: true,
             stable_instances: false,
             same_bootloaders: false,
@@ -349,6 +354,10 @@ impl World {
         u.aux_out_shut = false;
         self.log
             .push(format!("{}: enumerates as {:?}", u.location, u.mode));
+        if !self.opens_after.is_zero() {
+            self.units[unit].denied = true;
+            self.schedule(self.opens_after, unit, Event::Allow);
+        }
         let bootloaders = self
             .units
             .iter()
@@ -379,6 +388,7 @@ impl World {
         }
         match event {
             Event::Jumper(fitted) => self.units[unit].jumper = fitted,
+            Event::Allow => self.units[unit].denied = false,
             Event::EnergyFault => {
                 let now = self.now;
                 self.units[unit].energy.fail(now);
@@ -946,6 +956,11 @@ impl SimBus {
 
     pub fn set_denied(&self, unit: usize, denied: bool) {
         self.world().units[unit].denied = denied;
+    }
+
+    /// Lets this user open a unit only `after` it enumerates, as udev takes a moment.
+    pub fn set_opens_after(&self, after: Duration) {
+        self.world().opens_after = after;
     }
 
     pub fn set_aux_busy(&self, unit: usize, busy: bool) {

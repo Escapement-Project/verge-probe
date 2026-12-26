@@ -795,9 +795,9 @@ pub enum RestartError {
     NoReturn,
 }
 
-/// Restarts a unit running Verge, as unplugging it would, and waits for it to come back. The
-/// request goes to the probe's USB core rather than through CMSIS-DAP, so it reaches a unit a
-/// debugger holds.
+/// Restarts a unit running Verge, as unplugging it would, and waits until it is back and a program
+/// may open it. The request goes to the probe's USB core rather than through CMSIS-DAP, so it reaches
+/// a unit a debugger holds.
 pub fn restart<B: Bus>(bus: &B, unit: &Unit) -> Result<(), RestartError> {
     bus.device_control_out(
         &unit.device,
@@ -812,6 +812,7 @@ pub fn restart<B: Bus>(bus: &B, unit: &Unit) -> Result<(), RestartError> {
     // there it counts as back only once it has been seen gone.
     let deadline = bus.now() + RESTART_RETURNS;
     let mut gone = false;
+    let mut back = false;
     while bus.now() < deadline {
         bus.sleep(Duration::from_millis(100));
         let devices = bus.devices().map_err(RestartError::Look)?;
@@ -819,13 +820,36 @@ pub fn restart<B: Bus>(bus: &B, unit: &Unit) -> Result<(), RestartError> {
             None => gone = true,
             Some(device) if gone || device.instance != unit.device.instance => {
                 if device.role() == Some(Role::Probe) {
-                    return Ok(());
+                    back = true;
+                    if may_open(bus, device) {
+                        break;
+                    }
                 }
             }
             Some(_) => {}
         }
     }
-    Err(RestartError::NoReturn)
+    if back {
+        Ok(())
+    } else {
+        Err(RestartError::NoReturn)
+    }
+}
+
+/// Whether the system lets this user open `device` yet: Linux lists a device a moment before udev has
+/// set who may. One another program holds counts as open.
+fn may_open<B: Bus>(bus: &B, device: &UsbDevice) -> bool {
+    let refused = if device.dap_v2 {
+        bus.open_dap(device).err()
+    } else if device.aux {
+        bus.open_aux(device).err()
+    } else {
+        None
+    };
+    !matches!(
+        refused,
+        Some(BusError::Denied { .. } | BusError::Gone { .. })
+    )
 }
 
 /// What the bootloader of the unit in ISP mode says about itself, and the unit: the one at

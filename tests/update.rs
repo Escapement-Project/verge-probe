@@ -1484,3 +1484,18 @@ fn install_release(
         &Cancel::new(),
     )
 }
+
+/// A restart is over once a program may open the unit, which the system allows a moment after it
+/// lists it. One it never allows is back all the same.
+#[test]
+fn a_restart_waits_until_the_unit_may_be_opened() {
+    for (opens_after, opened) in [(730, true), (60_000, false)] {
+        let bus = SimBus::default();
+        bus.add_ours("v0.3.0");
+        let unit = detect(&bus).unwrap().remove(0);
+        bus.set_opens_after(Duration::from_millis(opens_after));
+        update::restart(&bus, &unit).unwrap();
+        let back = bus.devices().unwrap().remove(0);
+        assert_eq!(bus.open_dap(&back).is_ok(), opened, "{opens_after} ms");
+    }
+}
