@@ -700,7 +700,7 @@ dependencies = [
 [[package]]
 name = "escapement-tickwave-format"
 version = "0.3.0"
-source = "git+https://github.com/Escapement-Project/tickwave?rev=1f722b0579da913780efcdc3575d55f7e9db8d85#1f722b0579da913780efcdc3575d55f7e9db8d85"
+source = "git+https://github.com/Escapement-Project/tickwave?rev=59265cee6fa3b4f8f8f07bd26afcf351465deb13#59265cee6fa3b4f8f8f07bd26afcf351465deb13"
 dependencies = [
  "blake3",
  "postcard",
@@ -717,7 +717,7 @@ dependencies = [
 [[package]]
 name = "escapement-tickwave-view"
 version = "0.3.0"
-source = "git+https://github.com/Escapement-Project/tickwave?rev=1f722b0579da913780efcdc3575d55f7e9db8d85#1f722b0579da913780efcdc3575d55f7e9db8d85"
+source = "git+https://github.com/Escapement-Project/tickwave?rev=59265cee6fa3b4f8f8f07bd26afcf351465deb13#59265cee6fa3b4f8f8f07bd26afcf351465deb13"
 dependencies = [
  "escapement-tickwave-format",
  "foldhash",
